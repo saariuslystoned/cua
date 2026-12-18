@@ -13,13 +13,18 @@ use async_trait::async_trait;
 use cua_driver_core::health_report::{
     CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY, NAME_BINARY_VERSION,
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
-    NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
+    NAME_SECURE_EVENT_INPUT, NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_INPUT_MONITORING,
+    NAME_TCC_SCREEN_RECORDING,
 };
 
-use crate::permissions::status::{accessibility_granted, current_status, screen_recording_granted};
+use crate::input::diagnostics::{format_secure_input_message, secure_input_state, SecureInputState};
+use crate::permissions::status::{
+    accessibility_granted, current_status, input_monitoring_granted, screen_recording_granted,
+};
 
 /// macOS run order, in the order consumers see them reflected back in
-/// `report.checks[]`. Matches the Swift PR #1905 contract.
+/// `report.checks[]`. Matches the Swift PR #1905 contract plus input
+/// hardening diagnostics.
 pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_BINARY_VERSION,
     NAME_PLATFORM_SUPPORTED,
@@ -27,6 +32,8 @@ pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_BUNDLE_IDENTITY,
     NAME_TCC_ACCESSIBILITY,
     NAME_TCC_SCREEN_RECORDING,
+    NAME_TCC_INPUT_MONITORING,
+    NAME_SECURE_EVENT_INPUT,
     NAME_AX_CAPABILITY,
     NAME_SCREEN_CAPTURE_CAPABILITY,
 ];
@@ -56,6 +63,8 @@ impl HealthCheckProvider for MacosHealthProvider {
             NAME_BUNDLE_IDENTITY => check_bundle_identity(),
             NAME_TCC_ACCESSIBILITY => check_tcc_accessibility(),
             NAME_TCC_SCREEN_RECORDING => check_tcc_screen_recording(),
+            NAME_TCC_INPUT_MONITORING => check_tcc_input_monitoring(),
+            NAME_SECURE_EVENT_INPUT => check_secure_event_input(),
             NAME_AX_CAPABILITY => check_ax_capability(),
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability(),
             // Defensive: the dispatcher only forwards names in
@@ -229,6 +238,51 @@ fn check_tcc_screen_recording() -> CheckEntry {
          bundle_identity to confirm the right binary is being prompted.",
     )
     .with_data(data)
+}
+
+fn check_tcc_input_monitoring_from(granted: bool, bundle_identifier: Option<String>) -> CheckEntry {
+    let data = CheckData {
+        bundle_identifier,
+        input_monitoring: Some(granted),
+        ..Default::default()
+    };
+    if granted {
+        return CheckEntry::pass(NAME_TCC_INPUT_MONITORING, "Input Monitoring is granted.")
+            .with_data(data);
+    }
+    CheckEntry::fail(
+        NAME_TCC_INPUT_MONITORING,
+        "Input Monitoring is NOT granted for this process (optional for basic AX/CGEvent, required for IOHIDPostEvent fallback and EventTap monitoring).",
+        "Grant Input Monitoring to CuaDriver.app in System Settings → Privacy & Security → \
+         Input Monitoring if you need the IOHIDPostEvent relative-delta backend or passive EventTap monitoring.",
+    )
+    .with_data(data)
+}
+
+fn check_tcc_input_monitoring() -> CheckEntry {
+    check_tcc_input_monitoring_from(input_monitoring_granted(), current_bundle_identifier())
+}
+
+fn check_secure_event_input_from(state: SecureInputState) -> CheckEntry {
+    let data = CheckData {
+        secure_event_input_enabled: Some(state.enabled),
+        secure_event_input_pid: state.owning_pid,
+        ..Default::default()
+    };
+    if !state.enabled {
+        return CheckEntry::pass(NAME_SECURE_EVENT_INPUT, "Secure Event Input is inactive.")
+            .with_data(data);
+    }
+    CheckEntry::fail(
+        NAME_SECURE_EVENT_INPUT,
+        format_secure_input_message(state.owning_pid),
+        "Exit password fields or disable Secure Keyboard Entry in the owning application before sending synthetic keyboard input.",
+    )
+    .with_data(data)
+}
+
+fn check_secure_event_input() -> CheckEntry {
+    check_secure_event_input_from(secure_input_state())
 }
 
 fn check_ax_capability() -> CheckEntry {
@@ -527,5 +581,37 @@ mod tests {
             .expect("sw_vers should run on a macOS test host");
         let reference = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         assert_eq!(ours, reference);
+    }
+
+    #[test]
+    fn input_monitoring_and_secure_event_input_checks_populate_structured_data() {
+        let im_pass = check_tcc_input_monitoring_from(true, Some("com.trycua.driver".into()));
+        assert_eq!(im_pass.status, CheckStatus::Pass);
+        assert_eq!(im_pass.data.as_ref().unwrap().input_monitoring, Some(true));
+
+        let im_fail = check_tcc_input_monitoring_from(false, None);
+        assert_eq!(im_fail.status, CheckStatus::Fail);
+        assert_eq!(im_fail.data.as_ref().unwrap().input_monitoring, Some(false));
+        assert!(im_fail.hint.is_some());
+
+        let si_inactive = check_secure_event_input_from(SecureInputState {
+            enabled: false,
+            owning_pid: None,
+        });
+        assert_eq!(si_inactive.status, CheckStatus::Pass);
+        let si_inactive_data = si_inactive.data.unwrap();
+        assert_eq!(si_inactive_data.secure_event_input_enabled, Some(false));
+        assert_eq!(si_inactive_data.secure_event_input_pid, None);
+
+        let si_active = check_secure_event_input_from(SecureInputState {
+            enabled: true,
+            owning_pid: Some(4321),
+        });
+        assert_eq!(si_active.status, CheckStatus::Fail);
+        assert!(si_active.message.contains("4321"));
+        assert!(si_active.hint.is_some());
+        let si_active_data = si_active.data.unwrap();
+        assert_eq!(si_active_data.secure_event_input_enabled, Some(true));
+        assert_eq!(si_active_data.secure_event_input_pid, Some(4321));
     }
 }

@@ -1,5 +1,6 @@
 //! MCP tool implementations for macOS.
 
+mod annotation_tools;
 mod bring_to_front;
 mod capture_binding;
 mod click;
@@ -664,6 +665,11 @@ impl ToolState {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cursor_overlay_available: bool) -> Self {
+        Self::new(cursor_overlay_available, true, None)
+    }
+
     fn new_with_capture_service(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
         cursor_overlay_available: bool,
@@ -913,6 +919,9 @@ pub fn register_all(
     registry.register(Box::new(cursor_tools::SetAgentCursorEnabledTool::new(
         state.clone(),
     )));
+    registry.register(Box::new(cursor_tools::SetAgentCursorModeTool::new(
+        state.clone(),
+    )));
     registry.register(Box::new(cursor_tools::SetAgentCursorMotionTool::new(
         state.clone(),
     )));
@@ -920,6 +929,18 @@ pub fn register_all(
         state.clone(),
     )));
     registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
+        state.clone(),
+    )));
+    registry.register(Box::new(annotation_tools::SetOverlayAnnotationTool::new(
+        state.clone(),
+    )));
+    registry.register(Box::new(
+        annotation_tools::RemoveOverlayAnnotationTool::new(state.clone()),
+    ));
+    registry.register(Box::new(
+        annotation_tools::ClearOverlayAnnotationsTool::new(state.clone()),
+    ));
+    registry.register(Box::new(annotation_tools::ListOverlayAnnotationsTool::new(
         state.clone(),
     )));
     registry.register(Box::new(check_permissions::CheckPermissionsTool::new(

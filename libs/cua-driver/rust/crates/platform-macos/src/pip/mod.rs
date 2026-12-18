@@ -42,6 +42,7 @@
 //! `Mutex<Option<usize>>` and silently no-ops until init finishes.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use pip_preview::{PipBackend, PipConfig, PipFrame};
@@ -83,6 +84,22 @@ struct NativeHandles {
 }
 
 static HANDLES: Mutex<Option<NativeHandles>> = Mutex::new(None);
+static PIP_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+
+/// CGWindowID of the live Picture-in-Picture preview window, if present.
+/// Consumed by `cursor::overlay::overlay_window_ids()` so `SCContentFilter`
+/// (`exceptingWindows`) excludes the PiP window from screen capture.
+pub fn pip_window_id() -> Option<u32> {
+    match PIP_WINDOW_ID.load(Ordering::Acquire) {
+        0 => None,
+        window_id => Some(window_id),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_pip_window_id_for_test(window_id: u32) {
+    PIP_WINDOW_ID.store(window_id, Ordering::Release);
+}
 
 // ── libdispatch glue — same shape as cursor::overlay ──────────────────────
 
@@ -179,6 +196,10 @@ unsafe extern "C" fn shutdown_cb(_ctx: *mut c_void) {
     use objc2::runtime::AnyObject;
 
     let handles = HANDLES.lock().unwrap().take();
+    let prev_id = PIP_WINDOW_ID.swap(0, Ordering::AcqRel);
+    if prev_id != 0 {
+        crate::capture_stream::unregister_excluded_window_id(prev_id);
+    }
     if let Some(h) = handles {
         let win = h.window as *mut AnyObject;
         if !win.is_null() {
@@ -405,6 +426,13 @@ unsafe extern "C" fn init_cb(ctx: *mut c_void) {
     let _: () = msg_send![content_view, addSubview: image_view];
     let _: () = msg_send![pill, addSubview: label];
     let _: () = msg_send![content_view, addSubview: pill];
+
+    let window_number: isize = msg_send![win, windowNumber];
+    let pip_wid = u32::try_from(window_number).unwrap_or(0);
+    PIP_WINDOW_ID.store(pip_wid, Ordering::Release);
+    if pip_wid != 0 {
+        crate::capture_stream::register_excluded_window_id(pip_wid);
+    }
 
     // Show the window without making it key or activating the app.
     let _: () = msg_send![win, orderFrontRegardless];

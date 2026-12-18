@@ -6,6 +6,7 @@
 //! - `CubicBezier` + `PathPlanner` — Bezier path math (ported 1:1 from C#)
 //! - `OverlayCommand` — messages sent from MCP tools to the overlay thread
 
+pub mod annotations;
 pub mod badge_glyphs;
 pub mod bezier;
 pub mod capture_exclusion;
@@ -19,6 +20,11 @@ pub mod theme;
 pub mod theme_artifact;
 pub mod z_order;
 
+pub use annotations::{
+    default_fill_alpha, default_stroke_width, paint_annotations, parse_annotation_color,
+    sanitize_annotation_text, AnnotationKind, AnnotationStore, HoverUpdate, LogicalRect,
+    OverlayAnnotation, DEFAULT_ANNOTATION_COLOR, DISMISS_PILL_SIZE,
+};
 pub use badge_glyphs::{BadgeChip, BadgeGlyph};
 pub use bezier::CubicBezier;
 pub use motion::{MotionConfig, Spring};
@@ -53,6 +59,38 @@ pub use theme_artifact::{
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
 pub use z_order::ZOrderEnforcer;
 
+/// Delivery mode for the agent cursor overlay.
+///
+/// - [`CursorMode::Hardware`] (default): desktop-scope cursor moves drive the
+///   physical OS hardware pointer as before.
+/// - [`CursorMode::Parked`]: the physical OS cursor stays undisturbed; cursor
+///   motion and click ripples render exclusively on the transparent
+///   click-through overlay panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorMode {
+    #[default]
+    Hardware,
+    Parked,
+}
+
+impl CursorMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Parked => "parked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hardware" => Some(Self::Hardware),
+            "parked" => Some(Self::Parked),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration assembled from CLI arguments and passed to every
 /// platform backend when it initialises the overlay window.
 #[derive(Debug, Clone)]
@@ -72,6 +110,9 @@ pub struct CursorConfig {
     /// Whether the overlay is visible at startup.
     /// Pass `--no-overlay` to disable.
     pub enabled: bool,
+
+    /// Initial cursor delivery mode (`Hardware` or `Parked`).
+    pub cursor_mode: CursorMode,
 }
 
 impl Default for CursorConfig {
@@ -82,6 +123,7 @@ impl Default for CursorConfig {
             reduced_motion: ReducedMotion::Auto,
             motion: MotionConfig::default(),
             enabled: true,
+            cursor_mode: CursorMode::Hardware,
         }
     }
 }
@@ -149,6 +191,18 @@ impl CursorConfig {
                         i += 1;
                     }
                 }
+                "--cursor-mode" => {
+                    if let Some(value) = args.get(i + 1) {
+                        if let Some(mode) = CursorMode::parse(value) {
+                            cfg.cursor_mode = mode;
+                        } else {
+                            tracing::warn!(
+                                "--cursor-mode {value}: expected parked|hardware; using hardware"
+                            );
+                        }
+                        i += 1;
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -170,6 +224,8 @@ pub struct CursorInstanceConfig {
     pub theme_id: String,
     pub reduced_motion: ReducedMotion,
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: CursorMode,
 }
 
 impl Default for CursorInstanceConfig {
@@ -179,6 +235,7 @@ impl Default for CursorInstanceConfig {
             theme_id: DEFAULT_THEME_ID.into(),
             reduced_motion: ReducedMotion::Auto,
             enabled: true,
+            mode: CursorMode::Hardware,
         }
     }
 }
@@ -381,6 +438,8 @@ pub enum OverlayCommand {
     /// `[x, y, width, height]` in screen coordinates (top-left origin).
     /// `None` clears the highlight.
     ShowFocusRect(Option<[f64; 4]>),
+    /// Switch between hardware cursor follow and parked-pointer virtual cursor mode.
+    SetCursorMode(CursorMode),
 }
 
 /// Distance, in points, between a cursor's pointer point and its anchor.

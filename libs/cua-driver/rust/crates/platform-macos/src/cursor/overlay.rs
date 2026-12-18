@@ -1,4 +1,4 @@
-//! macOS agent-cursor overlay — transparent click-through NSWindow.
+//! macOS agent-cursor & annotation overlay — transparent click-through NSPanel.
 //!
 //! ## Architecture
 //!
@@ -36,8 +36,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cursor_overlay::{
-    CursorConfig, CursorKey, FocusRect, KeyedOverlayCommand, MotionConfig, MsgOutcome,
-    OverlayCommand, OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, ZOrderEnforcer,
+    AnnotationStore, CursorConfig, CursorKey, FocusRect, KeyedOverlayCommand, MotionConfig,
+    MsgOutcome, OverlayAnnotation, OverlayCommand, OverlayMsg, RenderEntry, RenderStateCore,
+    ScreenFrame, ZOrderEnforcer,
 };
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
@@ -83,10 +84,82 @@ static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new
 // Single-consumer slot; receiver is moved into run_on_main_thread().
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
+static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
+static EXTRA_OVERLAY_WINDOW_IDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static ANNOTATIONS: OnceLock<Mutex<AnnotationStore>> = OnceLock::new();
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn extra_overlay_window_ids() -> &'static Mutex<Vec<u32>> {
+    EXTRA_OVERLAY_WINDOW_IDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn annotation_store() -> &'static Mutex<AnnotationStore> {
+    ANNOTATIONS.get_or_init(|| Mutex::new(AnnotationStore::new()))
+}
+
+/// Monotonic timestamp in milliseconds for annotation creation and TTL expiry.
+pub fn annotation_monotonic_now_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Register an additional agent overlay/annotation `NSPanel` `CGWindowID` so
+/// `overlay_window_ids()` includes it for `SCContentFilter` exclusion.
+pub fn register_overlay_panel_window_id(window_id: u32) {
+    if window_id == 0 {
+        return;
+    }
+    let mut guard = extra_overlay_window_ids().lock().unwrap();
+    if !guard.contains(&window_id) {
+        guard.push(window_id);
+    }
+    drop(guard);
+    crate::capture_stream::register_excluded_window_id(window_id);
+}
+
+/// Unregister an additional overlay/annotation `NSPanel` `CGWindowID`.
+pub fn unregister_overlay_panel_window_id(window_id: u32) {
+    if window_id == 0 {
+        return;
+    }
+    let mut guard = extra_overlay_window_ids().lock().unwrap();
+    guard.retain(|&id| id != window_id);
+    drop(guard);
+    crate::capture_stream::unregister_excluded_window_id(window_id);
+}
+
+/// Return all active agent visual window IDs (`CGWindowID`) that must be
+/// excluded from `ScreenCaptureKit` (`SCContentFilter` `exceptingWindows`):
+/// the primary cursor/annotation `NSPanel`, any registered auxiliary panels,
+/// and the Picture-in-Picture window from [`crate::pip::pip_window_id`].
+pub fn overlay_window_ids() -> Vec<u32> {
+    let mut ids = Vec::new();
+    if let Some(primary) = overlay_window_id() {
+        ids.push(primary);
+    }
+    if let Ok(extra) = extra_overlay_window_ids().lock() {
+        for &id in extra.iter() {
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if let Some(pip_id) = crate::pip::pip_window_id() {
+        if pip_id != 0 && !ids.contains(&pip_id) {
+            ids.push(pip_id);
+        }
+    }
+    ids
+}
+
+#[cfg(test)]
+pub(crate) fn set_overlay_window_id_for_test(window_id: u32) {
+    OVERLAY_WINDOW_ID.store(window_id, Ordering::Release);
+}
 
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
-    window_id != 0 && OVERLAY_WINDOW_ID.load(Ordering::Acquire) == window_id
+    window_id != 0 && overlay_window_ids().contains(&window_id)
 }
 
 /// CGWindowID of the live overlay window, if one is on screen.
@@ -95,6 +168,69 @@ pub(crate) fn overlay_window_id() -> Option<u32> {
         0 => None,
         window_id => Some(window_id),
     }
+}
+
+/// Wake a parked render loop immediately (e.g. after updating annotations).
+pub fn wake_render_loop() {
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.try_send(OverlayMsg::Wake);
+    }
+}
+
+/// Insert or replace a vector annotation on the click-through overlay panel.
+pub fn upsert_annotation(annotation: OverlayAnnotation) -> Result<OverlayAnnotation, String> {
+    let id = annotation.annotation_id.clone();
+    let stored = {
+        let mut store = annotation_store().lock().unwrap();
+        store.prune_expired(annotation_monotonic_now_ms());
+        store.upsert(annotation)?;
+        store
+            .get(&id)
+            .cloned()
+            .expect("upserted annotation must exist in store")
+    };
+    note_overlay_frame(true);
+    wake_render_loop();
+    Ok(stored)
+}
+
+/// Remove a vector annotation by `annotation_id`. Returns `(removed, remaining)`.
+pub fn remove_annotation(annotation_id: &str) -> (bool, usize) {
+    let (removed, remaining) = {
+        let mut store = annotation_store().lock().unwrap();
+        store.prune_expired(annotation_monotonic_now_ms());
+        let removed = store.remove(annotation_id);
+        (removed, store.len())
+    };
+    if removed {
+        wake_render_loop();
+    }
+    (removed, remaining)
+}
+
+/// Clear all active vector annotations. Returns how many were removed.
+pub fn clear_annotations() -> usize {
+    let cleared = {
+        let mut store = annotation_store().lock().unwrap();
+        store.clear()
+    };
+    if cleared > 0 {
+        wake_render_loop();
+    }
+    cleared
+}
+
+/// Prune expired annotations and return all currently active annotations.
+pub fn list_annotations() -> Vec<OverlayAnnotation> {
+    let (items, pruned) = {
+        let mut store = annotation_store().lock().unwrap();
+        let pruned = store.prune_expired(annotation_monotonic_now_ms());
+        (store.iter().cloned().collect(), pruned)
+    };
+    if pruned > 0 {
+        wake_render_loop();
+    }
+    items
 }
 
 /// Whether the last composed frame could hold visible pixels, and when that
@@ -118,6 +254,13 @@ fn note_overlay_frame(paints: bool) {
 /// overlay window when this is true.
 pub(crate) fn overlay_may_show_pixels() -> bool {
     if OVERLAY_FRAME_PAINTS.load(Ordering::Acquire) {
+        return true;
+    }
+    if annotation_store()
+        .lock()
+        .ok()
+        .is_some_and(|store| !store.is_empty())
+    {
         return true;
     }
     OVERLAY_LAST_PAINT
@@ -366,22 +509,28 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
         return;
     }
 
+    let move_cmd = OverlayCommand::MoveTo {
+        x,
+        y,
+        // Arrive pointing upper-left (45°), matching the macOS system-cursor
+        // convention and Swift reference (`endAngleDegrees: 45`).
+        end_heading_radians: std::f64::consts::FRAC_PI_4,
+    };
+
+    // If the AppKit render thread is not running (e.g. headless/unit tests),
+    // enqueue the move without blocking indefinitely on an arrival oneshot.
+    if !RENDER_LOOP_RUNNING.load(Ordering::Acquire) {
+        send_command(key, move_cmd);
+        return;
+    }
+
     // Create a one-shot channel; store the sender (keyed) so the render thread
     // can fire it when this cursor's path finishes.
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     arrival_register(key.clone(), tx);
 
     // Send the MoveTo command (click offset applied inside apply_command).
-    send_command(
-        key,
-        OverlayCommand::MoveTo {
-            x,
-            y,
-            // Arrive pointing upper-left (45°), matching the macOS system-cursor
-            // convention and Swift reference (`endAngleDegrees: 45`).
-            end_heading_radians: std::f64::consts::FRAC_PI_4,
-        },
-    );
+    send_command(key, move_cmd);
 
     // Await arrival signal (fired from render thread when Dubins path ends).
     let _ = rx.await;
@@ -578,15 +727,25 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         }
     }
 
-    // ---- NSWindow: single alloc + initWithContentRect:... ----
+    // ---- NSPanel: borderless, non-activating floating overlay panel ----
+    // Public AppKit constants:
+    //   NSWindowStyleMaskBorderless = 0
+    //   NSWindowStyleMaskNonactivatingPanel = 1 << 7 (128)
+    //   NSBackingStoreBuffered = 2
+    //   NSWindowSharingReadOnly = 1
+    //   NSFloatingWindowLevel = 3 (kCGFloatingWindowLevel)
+    const NS_WINDOW_STYLE_MASK_BORDERLESS: u64 = 0;
+    const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: u64 = 1 << 7;
+    const NS_BACKING_STORE_BUFFERED: u64 = 2;
+    const NS_WINDOW_SHARING_READ_ONLY: u64 = 1;
+    const NS_FLOATING_WINDOW_LEVEL: i64 = 3;
+
     let win: *mut AnyObject = {
-        let allocated: *mut AnyObject = msg_send![class!(NSWindow), alloc];
-        // NSWindowStyleMaskBorderless = 0
-        // NSBackingStoreBuffered = 2
+        let allocated: *mut AnyObject = msg_send![class!(NSPanel), alloc];
         let w: *mut AnyObject = msg_send![allocated,
             initWithContentRect: screen_frame
-            styleMask: 0u64
-            backing: 2u64
+            styleMask: (NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL)
+            backing: NS_BACKING_STORE_BUFFERED
             defer: false
         ];
         w
@@ -600,17 +759,13 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let _: () = msg_send![win, setBackgroundColor: clear];
     let _: () = msg_send![win, setHasShadow: false];
     let _: () = msg_send![win, setIgnoresMouseEvents: true];
-    // NSWindowSharingReadOnly = 1. AppKit documents this as the default, but
-    // set it explicitly for the transparent agent overlay so ScreenCaptureKit
-    // includes browser-session cursors in Cua Driver recordings. Tahoe can
-    // otherwise show the overlay live while omitting it from an in-process
-    // display recording.
-    let _: () = msg_send![win, setSharingType: 1u64];
-    // NSNormalWindowLevel = 0.  The overlay lives at the normal window level so
-    // it appears in CGWindowList layer=0 results (which agents inspect via
-    // list_windows).  Z-ordering above the target is managed dynamically via
-    // orderWindow:relativeTo: (see dispatch_pin_above / render_loop repin).
-    let _: () = msg_send![win, setLevel: 0i64];
+    let _: () = msg_send![win, setFloatingPanel: true];
+    let _: () = msg_send![win, setBecomesKeyOnlyIfNeeded: true];
+    let _: () = msg_send![win, setWorksWhenModal: true];
+    // NSWindowSharingReadOnly = 1; ScreenCaptureKit agent captures exclude
+    // this panel explicitly via `overlay_window_ids()` -> `SCContentFilter`.
+    let _: () = msg_send![win, setSharingType: NS_WINDOW_SHARING_READ_ONLY];
+    let _: () = msg_send![win, setLevel: NS_FLOATING_WINDOW_LEVEL];
     // NSWindowCollectionBehaviorCanJoinAllSpaces(1<<0) | FullScreenAuxiliary(1<<8) | Stationary(1<<4)
     let _: () = msg_send![win, setCollectionBehavior: (1u64 | (1<<8) | (1<<4))];
     let _: () = msg_send![win, setReleasedWhenClosed: false];
@@ -670,11 +825,21 @@ fn render_loop(
     _win_w: f64,
     _win_h: f64,
 ) {
+    struct RenderLoopRunningGuard;
+    impl Drop for RenderLoopRunningGuard {
+        fn drop(&mut self) {
+            RENDER_LOOP_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    RENDER_LOOP_RUNNING.store(true, Ordering::Release);
+    let _running_guard = RenderLoopRunningGuard;
+
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
     let mut hover_poll_needed = false;
+    let mut last_ignores_mouse_events = true;
     // Repin bookkeeping: track last pinned wid and a frame counter for
     // the periodic defensive-repin (every ~60 active frames ≈ 1 s).
     let mut last_pinned: Option<u64> = None;
@@ -713,7 +878,7 @@ fn render_loop(
 
         // ── Phase 1: drain + tick all cursors (one lock acquisition) ──────
         // `pinned_wid` follows the most-recently-updated cursor: a single
-        // NSWindow can occupy only one z-band, so the last-active cursor's
+        // NSPanel can occupy only one z-band, so the last-active cursor's
         // target wins. `arrived` collects the keys whose path just ended.
         let (
             pinned_wid,
@@ -722,9 +887,10 @@ fn render_loop(
             win_w,
             win_h,
             had_msg,
-            hover_changed,
-            next_frame_tick_needed,
-            next_hover_poll_needed,
+            mut hover_changed,
+            mut next_frame_tick_needed,
+            mut next_hover_poll_needed,
+            sampled_pointer,
         ) = {
             let mut guard = RENDER.lock().unwrap();
             match guard.as_mut() {
@@ -753,7 +919,12 @@ fn render_loop(
                     if frame_tick_needed || had_msg {
                         arrived = map.tick_all(dt);
                     }
+                    let annotations_need_poll = annotation_store()
+                        .lock()
+                        .ok()
+                        .is_some_and(|s| s.has_dismissible() || s.has_expiring());
                     let pointer = if hover_poll_tick
+                        || annotations_need_poll
                         || map
                             .cursors
                             .values()
@@ -794,11 +965,45 @@ fn render_loop(
                         hover_changed,
                         next_frame_tick_needed,
                         next_hover_poll_needed,
+                        pointer,
                     )
                 }
                 None => break,
             }
         };
+
+        // ── Phase 1b: annotation TTL expiry & selective hover-dismiss ────
+        let (annotations_active, desired_ignores_mouse_events) = {
+            let mut store = annotation_store().lock().unwrap();
+            let pruned = store.prune_expired(annotation_monotonic_now_ms());
+            if pruned > 0 {
+                hover_changed = true;
+            }
+            let mouse_down = if store.has_dismissible() {
+                hardware_left_mouse_down()
+            } else {
+                false
+            };
+            let update = store.update_pointer_hover(sampled_pointer, mouse_down);
+            if update.visual_changed {
+                hover_changed = true;
+            }
+            if store.has_dismissible() || store.has_expiring() {
+                next_hover_poll_needed = true;
+            }
+            // While pointer is directly inside the compact `×` dismiss pill,
+            // run at 60fps so click-to-dismiss and click-through restoration
+            // happen instantaneously.
+            if !update.ignores_mouse_events {
+                next_frame_tick_needed = true;
+            }
+            (!store.is_empty(), update.ignores_mouse_events)
+        };
+
+        if desired_ignores_mouse_events != last_ignores_mouse_events {
+            dispatch_set_ignores_mouse_events(win_ptr, desired_ignores_mouse_events);
+            last_ignores_mouse_events = desired_ignores_mouse_events;
+        }
 
         // Fire arrival signals so each session's animate_cursor_to() unblocks.
         for k in &arrived {
@@ -808,18 +1013,16 @@ fn render_loop(
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
         // until the next command wakes the loop.
-        if frame_tick_needed || had_msg {
+        if frame_tick_needed || had_msg || (annotations_active && hover_changed) {
             repin_frames += 1;
             let pin_changed = pinned_wid != last_pinned;
             last_pinned = pinned_wid;
             if pinned_wid.is_some() && (pin_changed || repin_frames >= 60) {
                 MacZOrderEnforcer { win_ptr }.reassert(pinned_wid);
                 repin_frames = 0;
-            } else if raise_unpinned {
-                // A direct move_cursor has no target window to pin against.
-                // Raise the normal-level, click-through overlay without
-                // activating the driver so a later foreground application
-                // cannot cover a standalone session cursor.
+            } else if raise_unpinned || (had_msg && annotations_active && pinned_wid.is_none()) {
+                // Raise the floating non-activating overlay panel without
+                // activating the driver process.
                 dispatch_order_front(win_ptr);
                 repin_frames = 0;
             } else if repin_frames >= 60 {
@@ -827,7 +1030,7 @@ fn render_loop(
             }
         }
 
-        // ── Phase 2: composite every cursor into ONE pixmap ───────────────
+        // ── Phase 2: composite annotations + cursors into ONE pixmap ─────
         // Render only when a command arrived or the previous/next tick can
         // change pixels. A final frame is emitted as animations/fades finish so
         // the layer is left in the completed/cleared state before blocking.
@@ -836,17 +1039,27 @@ fn render_loop(
                 let guard = RENDER.lock().unwrap();
                 if let Some(map) = guard.as_ref() {
                     // Allocate the pixmap at the screen's PHYSICAL pixel
-                    // dimensions so the cursor rasterises at retina resolution.
-                    // The cursor's logical coordinates are scaled into pixmap
-                    // pixels inside `paint_cursor` (it multiplies px/py/sizes
-                    // by `backing_scale`).
+                    // dimensions so vectors rasterise at retina resolution.
                     let scale = map.platform.backing_scale.max(1.0);
                     let w = (win_w * scale).max(1.0) as u32;
                     let h = (win_h * scale).max(1.0) as u32;
                     let mut pm = tiny_skia::Pixmap::new(w.max(1), h.max(1))
                         .unwrap_or_else(|| tiny_skia::Pixmap::new(1, 1).unwrap());
                     let backing_scale_f32 = scale as f32;
-                    note_overlay_frame(map.cursors.values().any(cursor_may_paint));
+                    let has_annotations = {
+                        let store = annotation_store().lock().unwrap();
+                        cursor_overlay::paint_annotations(
+                            &mut pm,
+                            &store,
+                            0.0,
+                            0.0,
+                            backing_scale_f32,
+                        );
+                        !store.is_empty()
+                    };
+                    note_overlay_frame(
+                        has_annotations || map.cursors.values().any(cursor_may_paint),
+                    );
                     for (_k, rs) in &map.cursors {
                         let focus = rs.focus_rect.map(|rect| FocusRect {
                             rect,
@@ -880,6 +1093,45 @@ fn render_loop(
                 std::thread::sleep(remaining);
             }
         }
+    }
+}
+
+fn hardware_left_mouse_down() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    }
+    // kCGEventSourceStateCombinedSessionState = 0, kCGMouseButtonLeft = 0
+    unsafe { CGEventSourceButtonState(0, 0) }
+}
+
+fn dispatch_set_ignores_mouse_events(win_ptr: usize, ignores: bool) {
+    use std::ffi::c_void;
+
+    #[link(name = "System", kind = "framework")]
+    extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    unsafe extern "C" fn set_ignores_cb(ctx: *mut c_void) {
+        let (win_ptr, ignores): (usize, bool) = *Box::from_raw(ctx as *mut (usize, bool));
+        let win = win_ptr as *mut objc2::runtime::AnyObject;
+        let _: () = objc2::msg_send![win, setIgnoresMouseEvents: ignores];
+    }
+
+    let payload = Box::new((win_ptr, ignores));
+    unsafe {
+        let main_queue = &raw const _dispatch_main_q as *const c_void;
+        dispatch_async_f(
+            main_queue,
+            Box::into_raw(payload) as *mut c_void,
+            set_ignores_cb,
+        );
     }
 }
 
@@ -1360,5 +1612,34 @@ mod tests {
             rxb.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn overlay_window_ids_aggregates_overlay_panel_auxiliary_panels_and_pip() {
+        static WINDOW_ID_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = WINDOW_ID_TEST_LOCK.lock().unwrap();
+
+        set_overlay_window_id_for_test(0);
+        crate::pip::set_pip_window_id_for_test(0);
+        assert!(overlay_window_ids().is_empty());
+
+        set_overlay_window_id_for_test(4101);
+        register_overlay_panel_window_id(4102);
+        register_overlay_panel_window_id(4101); // duplicate of primary should dedupe
+        crate::pip::set_pip_window_id_for_test(5209);
+
+        let ids = overlay_window_ids();
+        assert_eq!(ids, vec![4101, 4102, 5209]);
+        assert!(is_overlay_window(4101));
+        assert!(is_overlay_window(4102));
+        assert!(is_overlay_window(5209));
+        assert!(!is_overlay_window(0));
+        assert!(!is_overlay_window(9999));
+
+        unregister_overlay_panel_window_id(4101);
+        unregister_overlay_panel_window_id(4102);
+        crate::pip::set_pip_window_id_for_test(0);
+        set_overlay_window_id_for_test(0);
+        assert!(overlay_window_ids().is_empty());
     }
 }

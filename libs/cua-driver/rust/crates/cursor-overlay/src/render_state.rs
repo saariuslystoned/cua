@@ -35,8 +35,8 @@
 //!   supplies one via the optional argument).
 
 use crate::{
-    CompiledTheme, CursorAction, CursorConfig, CursorVisualState, DeliveryModifier, MotionConfig,
-    OverlayCommand, PathPlanner, PathState, PlannedPath, Spring, TargetModifier,
+    CompiledTheme, CursorAction, CursorConfig, CursorMode, CursorVisualState, DeliveryModifier,
+    MotionConfig, OverlayCommand, PathPlanner, PathState, PlannedPath, Spring, TargetModifier,
 };
 use std::sync::Arc;
 
@@ -76,6 +76,8 @@ pub struct RenderStateCore {
     pub theme_fallback: Option<String>,
     /// User-controlled visibility.
     pub visible: bool,
+    /// Active cursor delivery mode (`Hardware` or `Parked`).
+    pub cursor_mode: CursorMode,
     /// The pinned target window is on another workspace (macOS Space), so the
     /// cursor must not paint over the user's current workspace at that
     /// window's coordinates. Platform adapters set it when handling
@@ -110,6 +112,7 @@ impl RenderStateCore {
     /// first-placement and snap rather than animate.
     pub fn new(cfg: CursorConfig) -> Self {
         let motion = cfg.motion.clone();
+        let cursor_mode = cfg.cursor_mode;
         let visual = CursorVisualState {
             reduced_motion: cfg.reduced_motion,
             ..CursorVisualState::default()
@@ -140,6 +143,7 @@ impl RenderStateCore {
             click_t: None,
             pressed: false,
             visible: true,
+            cursor_mode,
             idle_secs: 0.0,
             idle_alpha: 1.0,
             pinned_wid: None,
@@ -811,6 +815,11 @@ impl RenderStateCore {
                 true
             }
             OverlayCommand::ShowFocusRect(_) => false, // caller-specific
+            OverlayCommand::SetCursorMode(mode) => {
+                self.cursor_mode = mode;
+                self.cfg.cursor_mode = mode;
+                true
+            }
         }
     }
 }
@@ -955,6 +964,79 @@ pub fn paint_cursor(
                     tiny_skia::Transform::identity(),
                     None,
                 );
+            }
+        }
+    }
+
+    // --- Expanding click ripple centered on the pointer hotspot ---
+    // Drawn symmetrically around `(tip_x, tip_y)` so the hotspot centroid is
+    // preserved while giving crisp visual feedback for virtual/parked clicks.
+    if let Some(t) = core.click_t {
+        let t = t.clamp(0.0, 1.0) as f32;
+        let ease = 1.0 - (1.0 - t) * (1.0 - t);
+        let fade = (1.0 - t).powf(1.35) * alpha_scale;
+        let fill = crate::session_fill_rgba(&core.cfg.cursor_id);
+        let outer_radius = (6.0 + 20.0 * ease) * sf;
+        let outer_alpha = (225.0 * fade).round().clamp(0.0, 255.0) as u8;
+        if outer_alpha > 0 {
+            if let Some(ring) =
+                tiny_skia::PathBuilder::from_circle(tip_x as f32, tip_y as f32, outer_radius)
+            {
+                let ring_paint = tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
+                        fill[0],
+                        fill[1],
+                        fill[2],
+                        outer_alpha,
+                    )),
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                let stroke = tiny_skia::Stroke {
+                    width: (2.4 - 1.1 * t).max(1.0) * sf,
+                    ..Default::default()
+                };
+                pm.stroke_path(
+                    &ring,
+                    &ring_paint,
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+        if t < 0.7 {
+            let inner_t = (t / 0.7).clamp(0.0, 1.0);
+            let inner_radius = (3.0 + 11.0 * inner_t) * sf;
+            let inner_alpha = (160.0 * (1.0 - inner_t) * alpha_scale)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            if inner_alpha > 0 {
+                if let Some(inner) =
+                    tiny_skia::PathBuilder::from_circle(tip_x as f32, tip_y as f32, inner_radius)
+                {
+                    let inner_paint = tiny_skia::Paint {
+                        shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
+                            255,
+                            255,
+                            255,
+                            inner_alpha,
+                        )),
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    let stroke = tiny_skia::Stroke {
+                        width: 1.5 * sf,
+                        ..Default::default()
+                    };
+                    pm.stroke_path(
+                        &inner,
+                        &inner_paint,
+                        &stroke,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
             }
         }
     }
@@ -1581,5 +1663,86 @@ mod pointer_anchor_tests {
                 assert_hotspot_at(&core, backing_scale, 150.0, 110.0, "tracked drag");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod parked_mode_and_ripple_tests {
+    use super::*;
+    use crate::{CursorConfig, CursorMode};
+
+    #[test]
+    fn cursor_mode_transitions_and_click_ripple_renders_ring_pixels() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        assert_eq!(core.cursor_mode, CursorMode::Hardware);
+
+        assert!(core.apply_command_base(
+            OverlayCommand::SetCursorMode(CursorMode::Parked),
+            true,
+            true,
+        ));
+        assert_eq!(core.cursor_mode, CursorMode::Parked);
+        assert_eq!(core.cfg.cursor_mode, CursorMode::Parked);
+
+        core.motion.idle_hide_ms = 0.0;
+        core.apply_command_base(
+            OverlayCommand::SnapTo {
+                x: crate::anchor_for_pointer(120.0, 120.0, core.heading).0,
+                y: crate::anchor_for_pointer(120.0, 120.0, core.heading).1,
+                heading_radians: None,
+            },
+            true,
+            true,
+        );
+
+        let before = render_frame(&core, 260, 260, 0.0, 0.0, None, 1.0);
+
+        // Trigger a click ripple at the virtual cursor hotspot and advance
+        // midway through the 250ms ripple so the ring expands beyond the tip.
+        core.apply_command_base(
+            OverlayCommand::ClickPulse { x: 120.0, y: 120.0 },
+            true,
+            true,
+        );
+        assert!(core.click_t.is_some());
+        core.tick_swift_constants(0.10);
+        assert!(core.click_t.is_some());
+
+        let during_ripple = render_frame(&core, 260, 260, 0.0, 0.0, None, 1.0);
+        assert_ne!(
+            before.data(),
+            during_ripple.data(),
+            "click ripple must render distinct pixels around the virtual click point"
+        );
+
+        // Sample a ring of radius ~19pt around (120, 120) — expect non-zero alpha.
+        let mut ring_hits = 0usize;
+        for deg in 0..36 {
+            let rad = (deg as f64 * 10.0).to_radians();
+            for radius in [16.0_f64, 18.0, 20.0, 22.0] {
+                let x = (120.0 + rad.cos() * radius).round() as u32;
+                let y = (120.0 + rad.sin() * radius).round() as u32;
+                let idx = ((y * during_ripple.width() + x) * 4) as usize;
+                if during_ripple.data()[idx + 3] > 20 {
+                    ring_hits += 1;
+                }
+            }
+        }
+        assert!(
+            ring_hits > 10,
+            "expected expanding ripple ring pixels around (120, 120), got {ring_hits}"
+        );
+
+        // Complete the pulse and confirm click_t clears.
+        core.tick_swift_constants(0.25);
+        assert_eq!(core.click_t, None);
+
+        // Switch back to Hardware mode.
+        assert!(core.apply_command_base(
+            OverlayCommand::SetCursorMode(CursorMode::Hardware),
+            true,
+            true,
+        ));
+        assert_eq!(core.cursor_mode, CursorMode::Hardware);
     }
 }

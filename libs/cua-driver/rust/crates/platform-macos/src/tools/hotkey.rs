@@ -177,6 +177,8 @@ impl Tool for HotkeyTool {
             let display = raw_keys.join("+");
             let result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                let _held_guard =
+                    crate::input::held_inputs::HeldInputsGuard::track_global(None, &modifier_refs);
                 crate::input::keyboard::press_key_global(&key, &modifier_refs)
             })
             .await;
@@ -395,6 +397,8 @@ impl Tool for HotkeyTool {
                 tokio::task::spawn_blocking(move || {
                     let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    let _held_guard =
+                        crate::input::held_inputs::HeldInputsGuard::track_global(None, &m);
                     match (fg, coordinate_focus, window_id, element_ptr) {
                         // Chrome's native omnibox and Chromium/Electron inputs
                         // require a genuine foreground HID chord. Keep the exact

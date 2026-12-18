@@ -20,6 +20,7 @@ use std::sync::Arc;
 use super::ToolState;
 use crate::apps;
 use crate::focus_guard;
+use crate::input::held_inputs::{HeldInputsGuard, HeldMouseButton};
 use crate::input::mouse::DragButton;
 use crate::window_change_detector::WindowChangeDetector;
 
@@ -139,6 +140,16 @@ impl Tool for DragTool {
             );
             let result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                let held_button = match button {
+                    DragButton::Left => HeldMouseButton::Left,
+                    DragButton::Right => HeldMouseButton::Right,
+                    DragButton::Middle => HeldMouseButton::Center,
+                };
+                let held_guard = Arc::new(HeldInputsGuard::track_global(
+                    Some((held_button, Some((from_x, from_y)))),
+                    &modifier_refs,
+                ));
+                let held_for_progress = held_guard.clone();
                 crate::input::mouse::drag_at_xy_foreground_observed(
                     from_x,
                     from_y,
@@ -149,6 +160,7 @@ impl Tool for DragTool {
                     &modifier_refs,
                     button,
                     move |x, y| {
+                        held_for_progress.update_point((x, y));
                         crate::cursor::overlay::send_command(
                             cursor_for_drag.clone(),
                             cursor_overlay::track_pointer_command(x, y),
@@ -325,6 +337,15 @@ impl Tool for DragTool {
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     let do_it = move || -> anyhow::Result<()> {
                         let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+                        let held_button = match button {
+                            DragButton::Left => HeldMouseButton::Left,
+                            DragButton::Right => HeldMouseButton::Right,
+                            DragButton::Middle => HeldMouseButton::Center,
+                        };
+                        let held_guard = Arc::new(HeldInputsGuard::track_global(
+                            Some((held_button, Some((from_sx, from_sy)))),
+                            &m,
+                        ));
                         if let Some(wid) = foreground_window_id {
                             // Keep the exact target window active for the
                             // complete HID gesture, then restore the prior
@@ -334,6 +355,7 @@ impl Tool for DragTool {
                                 wid,
                                 || {
                                     let observed_cursor = cursor_for_drag.clone();
+                                    let held_for_progress = held_guard.clone();
                                     crate::input::mouse::drag_at_xy_observed(
                                         pid,
                                         from_sx,
@@ -349,6 +371,7 @@ impl Tool for DragTool {
                                         button,
                                         true,
                                         move |x, y| {
+                                            held_for_progress.update_point((x, y));
                                             crate::cursor::overlay::send_command(
                                                 observed_cursor.clone(),
                                                 cursor_overlay::track_pointer_command(x, y),
@@ -358,6 +381,7 @@ impl Tool for DragTool {
                                 },
                             );
                         }
+                        let held_for_progress = held_guard.clone();
                         crate::input::mouse::drag_at_xy_observed(
                             pid,
                             from_sx,
@@ -373,6 +397,7 @@ impl Tool for DragTool {
                             button,
                             fg,
                             move |x, y| {
+                                held_for_progress.update_point((x, y));
                                 crate::cursor::overlay::send_command(
                                     cursor_for_drag.clone(),
                                     cursor_overlay::track_pointer_command(x, y),

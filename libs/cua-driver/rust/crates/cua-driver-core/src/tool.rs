@@ -413,6 +413,11 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "history_status" => &["history.status"],
         "history_query" => &["history.query"],
 
+        // ── preemption & batch step runner ───────────────────────────
+        "run_steps" => &["execution.batch"],
+        "get_preemption_state" => &["preemption.state"],
+        "configure_preemption" => &["preemption.configure"],
+
         // ── unsupported_platform stub & anything else ────────────────
         _ => &[],
     };
@@ -644,6 +649,7 @@ pub struct ToolRegistry {
     approval_broker: Arc<crate::consent::ApprovalBroker>,
     protected_resource_grants: Arc<crate::consent::ProtectedResourceGrants>,
     protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
+    preemption_guard: Option<Arc<dyn crate::preemption::PreemptionGuard>>,
 }
 
 impl ToolRegistry {
@@ -713,6 +719,7 @@ impl ToolRegistry {
             approval_broker,
             protected_resource_grants,
             protected_resource_ownership,
+            preemption_guard: None,
         }
     }
 
@@ -738,6 +745,31 @@ impl ToolRegistry {
         &self,
     ) -> Arc<crate::consent::ProtectedResourceOwnershipStore> {
         self.protected_resource_ownership.clone()
+    }
+
+    /// Install the runtime-owned preemption guard enforcing physical-input
+    /// cooldowns, post-interruption observation gating, and double-Escape abort.
+    pub fn set_preemption_guard(&mut self, guard: Arc<dyn crate::preemption::PreemptionGuard>) {
+        let weak_guard = Arc::downgrade(&guard);
+        let registration = crate::session::register_scoped_session_end_hook(move |session_id| {
+            if let Some(guard) = weak_guard.upgrade() {
+                guard.retire_session(session_id);
+            }
+        });
+        self.session_end_hooks.push(registration);
+        self.preemption_guard = Some(guard);
+    }
+
+    /// Return the installed preemption guard, if any.
+    pub fn preemption_guard(&self) -> Option<Arc<dyn crate::preemption::PreemptionGuard>> {
+        self.preemption_guard.clone()
+    }
+
+    /// Register the preemption-aware sequential batch runner (`run_steps`).
+    pub fn register_step_runner_tool(&mut self) {
+        self.register(Box::new(crate::step_runner::RunStepsTool::new(
+            self.replay_registry.clone(),
+        )));
     }
 
     async fn snapshot_running_pids(&self) -> Option<std::collections::BTreeSet<i64>> {
@@ -1544,6 +1576,18 @@ impl ToolRegistry {
                 None
             };
 
+        // Enforce physical-human preemption, post-interruption observation
+        // gating, and double-Escape abort before recording or desktop dispatch.
+        if let Some(guard) = self.preemption_guard.as_ref() {
+            if let Err(nack) =
+                guard.check_action(resolved_name, &public_args, runtime_session.as_deref())
+            {
+                let mut refusal = nack.to_tool_result(resolved_name);
+                restore_public_runtime_result(&mut refusal, &runtime_prefix);
+                return refusal;
+            }
+        }
+
         // Capture start time for recording timestamps only after validation.
         let launch_snapshot = if resolved_name == "launch_app" {
             self.snapshot_running_pids().await
@@ -1566,6 +1610,9 @@ impl ToolRegistry {
                     | "stop_recording"
                     | "get_recording_state"
                     | "replay_trajectory"
+                    | "run_steps"
+                    | "get_preemption_state"
+                    | "configure_preemption"
                     | "start_session"
                     | "end_session"
             );
@@ -1622,6 +1669,17 @@ impl ToolRegistry {
             })
             .flatten();
 
+        // Capture the interruption revision before observation executes so a
+        // physical interruption arriving mid-capture cannot be stamped as
+        // already observed by a stale frame.
+        let pre_observation_rev = if crate::preemption::is_observation_tool(resolved_name) {
+            self.preemption_guard
+                .as_ref()
+                .map(|guard| guard.interruption_revision())
+        } else {
+            None
+        };
+
         // Desktop pixels read off a capped get_desktop_state image are mapped
         // back to the uncapped capture before any platform interprets them.
         crate::desktop_capture_scale::map_desktop_args(&mut args);
@@ -1630,6 +1688,14 @@ impl ToolRegistry {
             tool.invoke(args.clone()),
         )
         .await;
+        if result.is_error != Some(true) {
+            if let Some(observed_rev) = pre_observation_rev {
+                if let Some(Value::Object(map)) = result.structured_content.as_mut() {
+                    map.entry("interruption_revision".to_owned())
+                        .or_insert_with(|| Value::from(observed_rev));
+                }
+            }
+        }
         match resolved_name {
             "get_desktop_state" if result.is_error != Some(true) => {
                 crate::desktop_capture_scale::record_desktop_state(
@@ -1730,6 +1796,13 @@ impl ToolRegistry {
                         "detail": error,
                     }));
                 }
+            }
+        }
+        if result.is_error != Some(true) {
+            if let (Some(guard), Some(observed_rev)) =
+                (self.preemption_guard.as_ref(), pre_observation_rev)
+            {
+                guard.record_observation(runtime_session.as_deref(), observed_rev);
             }
         }
         // Use the original name for downstream code paths below so the

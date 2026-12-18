@@ -76,6 +76,7 @@ pub mod perception_client;
 pub mod perception_tools;
 pub mod pip_hook;
 pub mod policy;
+pub mod preemption;
 pub mod protocol;
 pub mod recording;
 pub mod recording_loader;
@@ -91,6 +92,7 @@ pub mod single_flight;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
 pub mod socket_io;
+pub mod step_runner;
 pub mod text_sanitize;
 pub mod timestamp;
 pub mod tool;

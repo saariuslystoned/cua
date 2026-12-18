@@ -872,6 +872,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_session_state"
         | "get_agent_cursor_state"
         | "get_recording_state"
+        | "get_preemption_state"
         | "check_for_update"
         | "health_report"
         | "probe" => RiskClass::R0,
@@ -900,7 +901,9 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "end_session"
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme" => RiskClass::R1,
+        | "set_agent_cursor_theme"
+        | "configure_preemption"
+        | "run_steps" => RiskClass::R1,
 
         "clipboard_write" => RiskClass::R1,
 

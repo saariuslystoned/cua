@@ -247,6 +247,8 @@ impl Tool for PressKeyTool {
             let key_for_input = key.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                let _held_guard =
+                    crate::input::held_inputs::HeldInputsGuard::track_global(None, &modifier_refs);
                 crate::input::keyboard::press_key_global(&key_for_input, &modifier_refs)
             })
             .await;
@@ -411,6 +413,8 @@ impl Tool for PressKeyTool {
                 tokio::task::spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    let _held_guard =
+                        crate::input::held_inputs::HeldInputsGuard::track_global(None, &m);
                     // Foreground rung: keep the exact target frontmost through a genuine
                     // physical HID key down/up pair, then restore. PID-routed events without the
                     // authentication envelope reach NSMenu, but Chromium/Electron may

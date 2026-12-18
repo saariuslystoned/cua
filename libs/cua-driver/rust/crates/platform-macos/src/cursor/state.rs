@@ -15,6 +15,9 @@ pub struct CursorConfig {
     pub reduced_motion: cursor_overlay::ReducedMotion,
     /// Whether the overlay is currently visible.
     pub enabled: bool,
+    /// Cursor delivery mode (`hardware` vs `parked` virtual cursor).
+    #[serde(default)]
+    pub mode: cursor_overlay::CursorMode,
 }
 
 impl Default for CursorConfig {
@@ -24,6 +27,7 @@ impl Default for CursorConfig {
             theme_id: cursor_overlay::DEFAULT_THEME_ID.into(),
             reduced_motion: cursor_overlay::ReducedMotion::Auto,
             enabled: true,
+            mode: cursor_overlay::CursorMode::Hardware,
         }
     }
 }
@@ -208,6 +212,36 @@ impl CursorRegistry {
         state.config.enabled = enabled;
     }
 
+    /// Update the cursor delivery mode (`Hardware` vs `Parked`) for `cursor_id`,
+    /// obeying the same write-boundary resurrection guard as `set_enabled`.
+    pub fn set_mode(&self, cursor_id: &str, mode: cursor_overlay::CursorMode) {
+        if cursor_id.is_empty() || cua_driver_core::session::is_session_ended(cursor_id) {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let state = inner
+            .entry(cursor_id.to_owned())
+            .or_insert_with(|| CursorState {
+                config: CursorConfig {
+                    cursor_id: cursor_id.to_owned(),
+                    ..Default::default()
+                },
+                position: None,
+            });
+        state.config.mode = mode;
+    }
+
+    /// Non-creating read of a cursor's delivery mode, defaulting to
+    /// [`cursor_overlay::CursorMode::Hardware`] when the id has no entry yet.
+    pub fn mode(&self, cursor_id: &str) -> cursor_overlay::CursorMode {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(cursor_id)
+            .map(|state| state.config.mode)
+            .unwrap_or_default()
+    }
+
     pub fn all_states(&self) -> Vec<CursorState> {
         self.inner.lock().unwrap().values().cloned().collect()
     }
@@ -306,5 +340,28 @@ mod tests {
         let s = reg.get(sid).expect("live session cursor must exist");
         assert!(s.config.enabled);
         assert_eq!(s.position.as_ref().map(|p| (p.x, p.y)), Some((7.0, 8.0)));
+    }
+
+    #[test]
+    fn cursor_mode_transitions_and_ended_session_guard() {
+        let reg = CursorRegistry::new();
+        let sid = "wb-cursor-mode-live-1";
+        assert_eq!(reg.mode(sid), cursor_overlay::CursorMode::Hardware);
+
+        reg.set_mode(sid, cursor_overlay::CursorMode::Parked);
+        assert_eq!(reg.mode(sid), cursor_overlay::CursorMode::Parked);
+        assert_eq!(
+            reg.get(sid).unwrap().config.mode,
+            cursor_overlay::CursorMode::Parked
+        );
+
+        reg.set_mode(sid, cursor_overlay::CursorMode::Hardware);
+        assert_eq!(reg.mode(sid), cursor_overlay::CursorMode::Hardware);
+
+        let ended = "wb-cursor-mode-ended-2";
+        fire_session_end(ended);
+        reg.set_mode(ended, cursor_overlay::CursorMode::Parked);
+        assert!(reg.get(ended).is_none());
+        assert_eq!(reg.mode(ended), cursor_overlay::CursorMode::Hardware);
     }
 }

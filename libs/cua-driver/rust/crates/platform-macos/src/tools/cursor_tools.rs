@@ -62,17 +62,115 @@ impl Tool for SetAgentCursorEnabledTool {
             Err(error) => return error,
         };
         let session = resolve_cursor_key(&args);
+        if let Some(mode_str) = args.opt_str("mode") {
+            let Some(mode) = cursor_overlay::CursorMode::parse(&mode_str) else {
+                return ToolResult::error(format!(
+                    "Invalid cursor mode '{mode_str}': expected 'parked' or 'hardware'."
+                ));
+            };
+            self.state.cursor_registry.set_mode(&session, mode);
+            crate::cursor::overlay::send_command(
+                session.clone(),
+                cursor_overlay::OverlayCommand::SetCursorMode(mode),
+            );
+        }
         self.state.cursor_registry.set_enabled(&session, enabled);
         crate::cursor::overlay::send_command(
             session.clone(),
             cursor_overlay::OverlayCommand::SetEnabled(enabled),
         );
+        let mode = self.state.cursor_registry.mode(&session);
         ToolResult::text(format!(
-            "Agent cursor for session '{session}' {}.",
-            if enabled { "enabled" } else { "disabled" }
+            "Agent cursor for session '{session}' {} (mode: {}).",
+            if enabled { "enabled" } else { "disabled" },
+            mode.as_str()
         ))
         .with_structured(serde_json::json!({
             "session": session,
+            "enabled": enabled,
+            "mode": mode.as_str()
+        }))
+    }
+}
+
+pub struct SetAgentCursorModeTool {
+    state: Arc<ToolState>,
+}
+
+impl SetAgentCursorModeTool {
+    pub fn new(state: Arc<ToolState>) -> Self {
+        Self { state }
+    }
+}
+
+static MODE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+fn mode_def() -> &'static ToolDef {
+    MODE_DEF.get_or_init(|| ToolDef {
+        name: "set_agent_cursor_mode".into(),
+        description: "Set the agent cursor mode for a session: 'parked' renders virtual cursor \
+            motion and click ripples on the transparent click-through overlay without disturbing \
+            the physical OS pointer; 'hardware' moves the physical OS pointer on desktop actions."
+            .into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "required": ["mode"],
+            "properties": {
+                "session": cua_driver_core::tool_schema::session_schema(),
+                "mode": {
+                    "type": "string",
+                    "enum": ["parked", "hardware"],
+                    "description": "Cursor mode: 'parked' (virtual overlay cursor only) or 'hardware' (physical OS cursor)."
+                }
+            },
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    })
+}
+
+#[async_trait]
+impl Tool for SetAgentCursorModeTool {
+    fn def(&self) -> &ToolDef {
+        mode_def()
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        if !self.state.cursor_overlay_available {
+            return super::cursor_overlay_unavailable();
+        }
+        use cua_driver_core::tool_args::ArgsExt;
+        let mode_str = match args.require_str("mode") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let Some(mode) = cursor_overlay::CursorMode::parse(&mode_str) else {
+            return ToolResult::error(format!(
+                "Invalid cursor mode '{mode_str}': expected 'parked' or 'hardware'."
+            ));
+        };
+        let session = resolve_cursor_key(&args);
+        self.state.cursor_registry.set_mode(&session, mode);
+        crate::cursor::overlay::send_command(
+            session.clone(),
+            cursor_overlay::OverlayCommand::SetCursorMode(mode),
+        );
+        let enabled = self
+            .state
+            .cursor_registry
+            .get(&session)
+            .map(|state| state.config.enabled)
+            .unwrap_or(true);
+        ToolResult::text(format!(
+            "Agent cursor mode for session '{session}' set to '{}'.",
+            mode.as_str()
+        ))
+        .with_structured(serde_json::json!({
+            "session": session,
+            "mode": mode.as_str(),
             "enabled": enabled
         }))
     }
@@ -272,6 +370,10 @@ impl Tool for GetAgentCursorStateTool {
             .as_ref()
             .map(|state| state.config.enabled)
             .unwrap_or(true);
+        let mode = registry_state
+            .as_ref()
+            .map(|state| state.config.mode)
+            .unwrap_or_default();
         let position = registry_state
             .as_ref()
             .and_then(|state| state.position.as_ref())
@@ -298,6 +400,7 @@ impl Tool for GetAgentCursorStateTool {
             serde_json::json!({
                 "session": session,
                 "enabled": enabled,
+                "mode": mode.as_str(),
                 "position": position,
                 "theme": {
                     "id": theme_id,
@@ -364,5 +467,58 @@ mod tests {
             resolve_cursor_key(&json!({ "cursor_id": "legacy" })),
             "legacy"
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_mode_tool_and_enabled_mode_option_update_state() {
+        use super::{
+            GetAgentCursorStateTool, SetAgentCursorEnabledTool, SetAgentCursorModeTool,
+        };
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let state = Arc::new(super::super::ToolState::new_for_test(true));
+        let set_mode = SetAgentCursorModeTool::new(state.clone());
+        let set_enabled = SetAgentCursorEnabledTool::new(state.clone());
+        let get_state = GetAgentCursorStateTool::new(state.clone());
+
+        let initial = get_state
+            .invoke(json!({"session": "parked-mode-test"}))
+            .await;
+        assert_eq!(
+            initial.structured_content.as_ref().unwrap()["mode"],
+            "hardware"
+        );
+
+        let to_parked = set_mode
+            .invoke(json!({"session": "parked-mode-test", "mode": "parked"}))
+            .await;
+        assert_ne!(to_parked.is_error, Some(true));
+        assert_eq!(
+            to_parked.structured_content.as_ref().unwrap()["mode"],
+            "parked"
+        );
+
+        let after_parked = get_state
+            .invoke(json!({"session": "parked-mode-test"}))
+            .await;
+        assert_eq!(
+            after_parked.structured_content.as_ref().unwrap()["mode"],
+            "parked"
+        );
+
+        let via_enabled = set_enabled
+            .invoke(json!({"session": "parked-mode-test", "enabled": true, "mode": "hardware"}))
+            .await;
+        assert_ne!(via_enabled.is_error, Some(true));
+        assert_eq!(
+            via_enabled.structured_content.as_ref().unwrap()["mode"],
+            "hardware"
+        );
+
+        let invalid = set_mode
+            .invoke(json!({"session": "parked-mode-test", "mode": "invalid"}))
+            .await;
+        assert_eq!(invalid.is_error, Some(true));
     }
 }

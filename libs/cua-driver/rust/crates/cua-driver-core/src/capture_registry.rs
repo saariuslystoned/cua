@@ -443,6 +443,8 @@ pub struct CaptureRegistration {
     pub native_action_dimensions: NativeActionDimensions,
     pub screenshot_to_action: ScreenshotToActionTransform,
     pub binding: CaptureBinding,
+    pub display_generation: Option<u64>,
+    pub captured_monotonic_ns: Option<u64>,
 }
 
 pub struct CapturePublication {
@@ -474,6 +476,8 @@ pub struct CaptureActionAdmission {
     pub action_y: f64,
     pub native_action_dimensions: NativeActionDimensions,
     pub digest: ContentDigest,
+    pub display_generation: Option<u64>,
+    pub captured_monotonic_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Error, PartialEq)]
@@ -486,6 +490,8 @@ pub enum CaptureActionError {
     InvalidMappedPoint,
     #[error("capture native action frame no longer matches the live target")]
     NativeActionFrameMismatch,
+    #[error("capture display generation is stale; take a fresh capture after display reconfiguration")]
+    StaleDisplayFrame,
 }
 
 /// Wire code for a capture ID that does not parse.
@@ -521,6 +527,7 @@ impl CaptureActionError {
             Self::Lookup(lookup) => lookup.wire_code(),
             Self::InvalidScreenshotPoint | Self::InvalidMappedPoint => "capture_coordinate_invalid",
             Self::NativeActionFrameMismatch => "capture_frame_mismatch",
+            Self::StaleDisplayFrame => "stale_display_frame",
         }
     }
 }
@@ -547,6 +554,8 @@ struct StoredCapture {
     native_action_dimensions: NativeActionDimensions,
     screenshot_to_action: ScreenshotToActionTransform,
     binding: CaptureBinding,
+    display_generation: Option<u64>,
+    captured_monotonic_ns: Option<u64>,
     created_at: Duration,
     expires_at: Duration,
 }
@@ -563,6 +572,8 @@ impl fmt::Debug for StoredCapture {
             .field("native_action_dimensions", &self.native_action_dimensions)
             .field("screenshot_to_action", &self.screenshot_to_action)
             .field("binding", &self.binding)
+            .field("display_generation", &self.display_generation)
+            .field("captured_monotonic_ns", &self.captured_monotonic_ns)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -603,6 +614,14 @@ impl PerceptionCapture {
 
     pub fn expires_at(&self) -> Duration {
         self.0.expires_at
+    }
+
+    pub fn display_generation(&self) -> Option<u64> {
+        self.0.display_generation
+    }
+
+    pub fn captured_monotonic_ns(&self) -> Option<u64> {
+        self.0.captured_monotonic_ns
     }
 }
 
@@ -651,6 +670,14 @@ impl ActionCapture {
 
     pub fn expires_at(&self) -> Duration {
         self.0.expires_at
+    }
+
+    pub fn display_generation(&self) -> Option<u64> {
+        self.0.display_generation
+    }
+
+    pub fn captured_monotonic_ns(&self) -> Option<u64> {
+        self.0.captured_monotonic_ns
     }
 }
 
@@ -753,6 +780,9 @@ impl CaptureRegistry {
             namespace: self.namespace,
             sequence,
         };
+        if registration.display_generation == Some(0) {
+            return Err(CaptureStoreError::InvalidBinding);
+        }
         let capture = StoredCapture {
             id,
             png_bytes,
@@ -762,6 +792,8 @@ impl CaptureRegistry {
             native_action_dimensions: registration.native_action_dimensions,
             screenshot_to_action: registration.screenshot_to_action,
             binding: registration.binding,
+            display_generation: registration.display_generation,
+            captured_monotonic_ns: registration.captured_monotonic_ns,
             created_at,
             expires_at,
         };
@@ -818,6 +850,25 @@ impl CaptureRegistry {
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
+        self.admit_action_with_display_fence(request, None, None)
+    }
+
+    fn admit_action_with_display_fence(
+        &self,
+        request: CaptureActionRequest,
+        current_display_generation: Option<u64>,
+        expected_display_generation: Option<u64>,
+    ) -> Result<CaptureActionAdmission, CaptureActionError> {
+        if expected_display_generation == Some(0) {
+            return Err(CaptureActionError::StaleDisplayFrame);
+        }
+        if let (Some(expected), Some(current)) =
+            (expected_display_generation, current_display_generation)
+        {
+            if expected != current {
+                return Err(CaptureActionError::StaleDisplayFrame);
+            }
+        }
         let now = self.clock.now();
         let mut inner = self
             .inner
@@ -844,6 +895,20 @@ impl CaptureRegistry {
         }
         if capture.target != request.target {
             return Err(CaptureLookupError::TargetMismatch.into());
+        }
+        if let (Some(captured_gen), Some(current_gen)) =
+            (capture.display_generation, current_display_generation)
+        {
+            if captured_gen != current_gen {
+                return Err(CaptureActionError::StaleDisplayFrame);
+            }
+        }
+        if let (Some(captured_gen), Some(expected_gen)) =
+            (capture.display_generation, expected_display_generation)
+        {
+            if captured_gen != expected_gen {
+                return Err(CaptureActionError::StaleDisplayFrame);
+            }
         }
         if capture.native_action_dimensions != request.current_native_action_dimensions {
             return Err(CaptureActionError::NativeActionFrameMismatch);
@@ -872,6 +937,8 @@ impl CaptureRegistry {
             action_y,
             native_action_dimensions: capture.native_action_dimensions,
             digest: capture.digest,
+            display_generation: capture.display_generation,
+            captured_monotonic_ns: capture.captured_monotonic_ns,
         };
         self.remove_capture(&mut inner, request.capture_id);
         Ok(admission)
@@ -1153,6 +1220,15 @@ impl CaptureService {
     }
 
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
+        self.publish_with_display_fence(publication, None, None)
+    }
+
+    pub fn publish_with_display_fence(
+        &self,
+        publication: CapturePublication,
+        display_generation: Option<u64>,
+        captured_monotonic_ns: Option<u64>,
+    ) -> Result<CaptureId, CaptureStoreError> {
         let binding = self.binding(publication.session_id, publication.session_generation)?;
         self.registry.store(CaptureRegistration {
             png_bytes: publication.png_bytes,
@@ -1161,6 +1237,8 @@ impl CaptureService {
             native_action_dimensions: publication.native_action_dimensions,
             screenshot_to_action: publication.screenshot_to_action,
             binding,
+            display_generation,
+            captured_monotonic_ns,
         })
     }
 
@@ -1183,6 +1261,19 @@ impl CaptureService {
         self.registry.admit_action(request)
     }
 
+    pub fn admit_action_with_display_fence(
+        &self,
+        request: CaptureActionRequest,
+        current_display_generation: Option<u64>,
+        expected_display_generation: Option<u64>,
+    ) -> Result<CaptureActionAdmission, CaptureActionError> {
+        self.registry.admit_action_with_display_fence(
+            request,
+            current_display_generation,
+            expected_display_generation,
+        )
+    }
+
     /// Predict, without consuming anything, whether a capture-bound action
     /// with these trusted runtime arguments will be refused at admission.
     /// Returns the stable refusal wire code (`capture_id_invalid`,
@@ -1196,6 +1287,27 @@ impl CaptureService {
     /// reports are monotonic: an unknown, expired, or superseded capture never
     /// becomes admissible again.
     pub fn predict_action_refusal(&self, args: &serde_json::Value) -> Option<&'static str> {
+        self.predict_action_refusal_with_display_generation(args, None)
+    }
+
+    pub fn predict_action_refusal_with_display_generation(
+        &self,
+        args: &serde_json::Value,
+        current_display_generation: Option<u64>,
+    ) -> Option<&'static str> {
+        let expected_display_generation = args
+            .get("display_generation")
+            .and_then(serde_json::Value::as_u64);
+        if expected_display_generation == Some(0) {
+            return Some(CaptureActionError::StaleDisplayFrame.wire_code());
+        }
+        if let (Some(expected), Some(current)) =
+            (expected_display_generation, current_display_generation)
+        {
+            if expected != current {
+                return Some(CaptureActionError::StaleDisplayFrame.wire_code());
+            }
+        }
         let capture_id = args.get("capture_id")?.as_str()?;
         let id = match capture_id.parse::<CaptureId>() {
             Ok(id) => id,
@@ -1204,10 +1316,25 @@ impl CaptureService {
         let Ok(binding) = self.binding_from_args(args) else {
             return Some("capture_binding_failed");
         };
-        self.registry
-            .read_for_perception_bound(id, &binding)
-            .err()
-            .map(|error| error.wire_code())
+        let capture = match self.registry.read_for_perception_bound(id, &binding) {
+            Ok(capture) => capture,
+            Err(error) => return Some(error.wire_code()),
+        };
+        if let (Some(captured_gen), Some(current_gen)) =
+            (capture.display_generation(), current_display_generation)
+        {
+            if captured_gen != current_gen {
+                return Some(CaptureActionError::StaleDisplayFrame.wire_code());
+            }
+        }
+        if let (Some(captured_gen), Some(expected_gen)) =
+            (capture.display_generation(), expected_display_generation)
+        {
+            if captured_gen != expected_gen {
+                return Some(CaptureActionError::StaleDisplayFrame.wire_code());
+            }
+        }
+        None
     }
 
     pub fn retire_session(&self, binding: &CaptureBinding) -> usize {
@@ -1332,6 +1459,8 @@ mod tests {
             native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
             screenshot_to_action: ScreenshotToActionTransform::identity(),
             binding,
+            display_generation: None,
+            captured_monotonic_ns: None,
         }
     }
 
@@ -1467,6 +1596,8 @@ mod tests {
                 native_action_dimensions: NativeActionDimensions::new(4, 6).unwrap(),
                 screenshot_to_action: transform,
                 binding: owner.clone(),
+                display_generation: None,
+                captured_monotonic_ns: None,
             })
             .unwrap();
 
@@ -1980,6 +2111,10 @@ mod tests {
                 CaptureActionError::NativeActionFrameMismatch,
                 "capture_frame_mismatch",
             ),
+            (
+                CaptureActionError::StaleDisplayFrame,
+                "stale_display_frame",
+            ),
         ] {
             assert_eq!(error.wire_code(), code);
             assert_eq!(admission_error_code(&anyhow::Error::new(error)), code);
@@ -2066,5 +2201,108 @@ mod tests {
             Some("capture_expired")
         );
         assert_eq!(admit(expiring).unwrap_err().wire_code(), "capture_expired");
+    }
+
+    #[test]
+    fn display_generation_fence_rejects_stale_captures_and_args_without_consuming() {
+        let service = CaptureService::new(config(4, 10_000)).unwrap();
+        let target = CaptureTarget::PrimaryDesktop;
+        let id = service
+            .publish_with_display_fence(
+                CapturePublication {
+                    png_bytes: png(2, 2, 7),
+                    target: target.clone(),
+                    encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
+                    native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
+                    screenshot_to_action: ScreenshotToActionTransform::identity(),
+                    session_id: Arc::from("fence-session"),
+                    session_generation: 1,
+                },
+                Some(3),
+                Some(9_876_543_210),
+            )
+            .unwrap();
+
+        let owner = service.binding("fence-session", 1).unwrap();
+        let perception = service.read_for_perception(id, &owner).unwrap();
+        assert_eq!(perception.display_generation(), Some(3));
+        assert_eq!(perception.captured_monotonic_ns(), Some(9_876_543_210));
+
+        // Display generation bumped from 3 -> 4: admission fails closed without consuming.
+        let bumped_err = service
+            .admit_action_with_display_fence(
+                CaptureActionRequest {
+                    capture_id: id,
+                    binding: owner.clone(),
+                    target: target.clone(),
+                    current_native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
+                    screenshot_x: 0.5,
+                    screenshot_y: 0.5,
+                },
+                Some(4),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(bumped_err, CaptureActionError::StaleDisplayFrame);
+        assert_eq!(bumped_err.wire_code(), "stale_display_frame");
+        assert!(service.read_for_perception(id, &owner).is_ok());
+
+        // Caller supplied stale expected_display_generation (2 vs current 3): refused without consuming.
+        let stale_arg_err = service
+            .admit_action_with_display_fence(
+                CaptureActionRequest {
+                    capture_id: id,
+                    binding: owner.clone(),
+                    target: target.clone(),
+                    current_native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
+                    screenshot_x: 0.5,
+                    screenshot_y: 0.5,
+                },
+                Some(3),
+                Some(2),
+            )
+            .unwrap_err();
+        assert_eq!(stale_arg_err, CaptureActionError::StaleDisplayFrame);
+        assert!(service.read_for_perception(id, &owner).is_ok());
+
+        // Refusal prediction matches stale display fence without consuming.
+        assert_eq!(
+            service.predict_action_refusal_with_display_generation(
+                &serde_json::json!({
+                    "_session_id": "fence-session",
+                    "capture_id": id.to_string(),
+                }),
+                Some(4),
+            ),
+            Some("stale_display_frame")
+        );
+        assert_eq!(
+            service.predict_action_refusal_with_display_generation(
+                &serde_json::json!({
+                    "_session_id": "fence-session",
+                    "display_generation": 2,
+                }),
+                Some(3),
+            ),
+            Some("stale_display_frame")
+        );
+
+        // Matching display_generation admits and returns fence metadata.
+        let admission = service
+            .admit_action_with_display_fence(
+                CaptureActionRequest {
+                    capture_id: id,
+                    binding: owner,
+                    target,
+                    current_native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
+                    screenshot_x: 0.5,
+                    screenshot_y: 0.5,
+                },
+                Some(3),
+                Some(3),
+            )
+            .unwrap();
+        assert_eq!(admission.display_generation, Some(3));
+        assert_eq!(admission.captured_monotonic_ns, Some(9_876_543_210));
     }
 }

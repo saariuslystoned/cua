@@ -372,6 +372,7 @@ impl Tool for GetWindowStateTool {
         // against, and the raw capture's backing scale.
         let mut screenshot_frame_error = None;
         let mut screenshot_resize_scale = None;
+        let mut capture_fence = crate::display_fence::capture_fence_stamp();
         let screenshot = if should_capture {
             let out_file = screenshot_out_file.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<
@@ -384,9 +385,14 @@ impl Tool for GetWindowStateTool {
                     u32,
                     crate::windows::WindowBounds,
                     f64,
+                    crate::display_fence::DisplayFenceStamp,
                 ),
                 super::px_frame::PxFrameError,
             > {
+                // Record display_generation before pixel acquisition so any
+                // mid-capture display reconfiguration leaves the frame tagged
+                // with the older generation and fails closed at dispatch.
+                let gen_before = crate::display_fence::current_display_generation();
                 let bounds = crate::windows::window_bounds_by_id(window_id)
                     .filter(|b| b.width > 0.0 && b.height > 0.0)
                     .ok_or(super::px_frame::PxFrameError::WindowNotFound { window_id })?;
@@ -396,6 +402,11 @@ impl Tool for GetWindowStateTool {
                         reason: e.to_string(),
                     }
                 })?;
+                let captured_monotonic_ns = crate::display_fence::monotonic_now_ns();
+                let fence = crate::display_fence::DisplayFenceStamp {
+                    display_generation: gen_before,
+                    captured_monotonic_ns,
+                };
                 let (orig_w, orig_h) = crate::capture::png_dimensions(&raw).map_err(|e| {
                     super::px_frame::PxFrameError::CaptureUnavailable {
                         window_id,
@@ -432,6 +443,7 @@ impl Tool for GetWindowStateTool {
                         orig_h,
                         bounds,
                         scale,
+                        fence,
                     ))
                 } else {
                     Ok((
@@ -443,11 +455,13 @@ impl Tool for GetWindowStateTool {
                         orig_h,
                         bounds,
                         scale,
+                        fence,
                     ))
                 }
             }).await;
             match res {
-                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale))) => {
+                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale, fence))) => {
+                    capture_fence = fence;
                     if !observation_only {
                         screenshot_resize_scale = Some(orig_w as f64 / w as f64);
                     }
@@ -547,13 +561,15 @@ impl Tool for GetWindowStateTool {
         }
         let capture_id = match (snapshot_id, screenshot.as_ref()) {
             (Some(_), Some((png, _, width, height, native_width, native_height, _, _))) => {
-                match self.state.capture_bindings.publish_window(
+                match self.state.capture_bindings.publish_window_with_fence(
                     &args,
                     pid,
                     window_id,
                     png.clone(),
                     (*width, *height),
                     (*native_width, *native_height),
+                    capture_fence.display_generation,
+                    capture_fence.captured_monotonic_ns,
                 ) {
                     Ok(capture_id) => Some(capture_id),
                     Err(error) => return error,
@@ -600,6 +616,8 @@ impl Tool for GetWindowStateTool {
         let mut structured = serde_json::json!({
             "window_id": window_id,
             "pid": pid,
+            "display_generation": capture_fence.display_generation,
+            "captured_monotonic_ns": capture_fence.captured_monotonic_ns,
             "element_count": element_count,
             "total_element_count": element_count,
             "returned_element_count": filtered_element_count,

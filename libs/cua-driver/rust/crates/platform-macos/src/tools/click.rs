@@ -217,6 +217,7 @@ fn def() -> &'static ToolDef {
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
                 "snapshot_id": cua_driver_core::tool_schema::snapshot_id_schema(),
                 "capture_id": { "type": "string", "description": "Optional immutable source capture ID returned by get_window_state or get_desktop_state. With x,y, Driver atomically admits and consumes that exact capture before dispatch; stale, mismatched, or out-of-bounds captures are refused without fallback." },
+                "display_generation": { "type": "integer", "minimum": 1, "description": "Optional display configuration generation returned by get_window_state or get_desktop_state. When supplied, Driver fails closed pre-delivery with `stale_display_frame` if a display switch, resolution change, or scale reconfiguration has occurred since capture." },
                 "x":             { "type": "number",  "description": "X in screenshot pixels. A window target uses the get_window_state PNG; a desktop target uses the native get_desktop_state PNG. The driver reverses Retina backing scale and any window-image downscale." },
                 "y":             { "type": "number",  "description": "Y in screenshot pixels from the image selected by target." },
                 "action":        { "type": "string",  "description": "AX action: press, show_menu, pick, confirm, cancel, open." },
@@ -267,6 +268,14 @@ impl Tool for ClickTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+
+        // Pre-delivery display-switch frame fence: if the caller supplies a
+        // display_generation from an earlier observation, fail closed before
+        // touching the cursor overlay or posting any event.
+        if let Err(refusal) = crate::display_fence::validate_optional_display_generation_arg(&args)
+        {
+            return refusal;
+        }
 
         // ── Window-less screen-absolute branch (scope="desktop") ──────
         // x,y given with NO pid and NO window_id → the coordinates are TRUE
@@ -1637,6 +1646,55 @@ mod tests {
         assert!(enum_vals.contains(&"right"));
         assert!(enum_vals.contains(&"middle"));
         assert_eq!(props["capture_id"]["type"], "string");
+        assert_eq!(props["display_generation"]["type"], "integer");
+        assert_eq!(props["display_generation"]["minimum"], 1);
+    }
+
+    #[tokio::test]
+    async fn stale_display_generation_refuses_click_pre_delivery() {
+        let _guard = crate::display_fence::display_generation_test_lock();
+        let state = Arc::new(ToolState::new(false, false, None));
+        let tool = ClickTool::new(state);
+        let stale_gen = crate::display_fence::bump_display_generation_for_test();
+        let current_gen = crate::display_fence::bump_display_generation_for_test();
+
+        let desktop_refusal = tool
+            .invoke(serde_json::json!({
+                "x": 100.0,
+                "y": 100.0,
+                "scope": "desktop",
+                "display_generation": stale_gen,
+            }))
+            .await;
+        assert_eq!(desktop_refusal.is_error, Some(true));
+        let desktop_sc = desktop_refusal
+            .structured_content
+            .expect("structured refusal");
+        assert_eq!(desktop_sc["code"], "stale_display_frame");
+        assert_eq!(desktop_sc["effect"], "refused");
+        assert_eq!(desktop_sc["expected_display_generation"], stale_gen);
+        assert!(
+            desktop_sc["current_display_generation"]
+                .as_u64()
+                .expect("current_display_generation")
+                >= current_gen
+        );
+
+        let window_refusal = tool
+            .invoke(serde_json::json!({
+                "pid": 12345,
+                "window_id": 67890,
+                "x": 10.0,
+                "y": 20.0,
+                "display_generation": stale_gen,
+            }))
+            .await;
+        assert_eq!(window_refusal.is_error, Some(true));
+        let window_sc = window_refusal
+            .structured_content
+            .expect("structured refusal");
+        assert_eq!(window_sc["code"], "stale_display_frame");
+        assert_eq!(window_sc["effect"], "refused");
     }
 
     /// Surface 5 hard constraint: the tool description must mention the

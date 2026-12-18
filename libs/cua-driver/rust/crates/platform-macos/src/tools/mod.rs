@@ -35,6 +35,7 @@ mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
+mod preemption_tools;
 pub(crate) mod px_frame;
 mod set_config;
 mod type_text_chars;
@@ -966,6 +967,22 @@ pub fn register_all(
     // Recording / replay + session-lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
+
+    // Source-tagged passive CGEventTap preemption watcher + double-Escape
+    // hardware abort + batch step runner (`run_steps`).
+    let preemption_watcher = crate::input::preemption::MacosPreemptionWatcher::start_default();
+    registry.set_preemption_guard(preemption_watcher.controller());
+    registry.register_step_runner_tool();
+    registry.register(Box::new(preemption_tools::GetPreemptionStateTool::new(
+        preemption_watcher.clone(),
+    )));
+    registry.register(Box::new(preemption_tools::ConfigurePreemptionTool::new(
+        preemption_watcher.clone(),
+    )));
+    let watcher_cleanup = preemption_watcher;
+    registry.retain_runtime_cleanup(move || {
+        watcher_cleanup.stop();
+    });
 }
 
 #[cfg(test)]

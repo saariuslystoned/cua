@@ -10,12 +10,14 @@
 
 pub mod ax_actions;
 pub mod diagnostics;
+pub mod held_inputs;
 pub mod hid_delta;
 pub mod interactive;
 pub mod keyboard;
 pub mod mouse;
 pub mod period_guard;
 pub mod pointer_toolkit;
+pub mod preemption;
 pub mod skylight;
 pub mod source;
 
@@ -24,6 +26,10 @@ pub use diagnostics::{
     current_input_diagnostics, input_monitoring_granted, is_secure_event_input_enabled,
     secure_event_input_pid, secure_input_state, InputDiagnostics, SecureInputActiveError,
     SecureInputState, INPUT_MONITORING_MISSING_CODE, SECURE_EVENT_INPUT_ACTIVE_CODE,
+};
+pub use held_inputs::{
+    release_all_held_inputs, HeldInputsGuard, HeldInputsSnapshot, HeldInputsTracker,
+    HeldModifierKey, HeldMouseButton, ReleasedInputsReceipt,
 };
 pub use hid_delta::{HidDeltaBackend, HidDeltaError, HidMouseButton, PointerAccelerationCurve};
 pub use interactive::{

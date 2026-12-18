@@ -21,7 +21,7 @@ use core_graphics::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
         ScrollEventUnit,
     },
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
     geometry::CGPoint,
 };
 use foreign_types::ForeignType;
@@ -319,12 +319,10 @@ fn run_worker(
     receiver: Receiver<WorkItem>,
     ready: mpsc::Sender<Result<()>>,
 ) {
-    let source = match CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+    let source = match super::source::new_agent_event_source() {
         Ok(source) => source,
-        Err(_) => {
-            let _ = ready.send(Err(InteractiveInputError::Native(
-                "CGEventSource::new failed".to_owned(),
-            )));
+        Err(error) => {
+            let _ = ready.send(Err(InteractiveInputError::Native(error.to_string())));
             return;
         }
     };
@@ -452,6 +450,7 @@ impl NativeInputState {
     }
 
     fn commit_text(&self, text: &str) -> Result<()> {
+        let _period_guard = super::period_guard::PeriodSubstitutionGuard::for_text(text);
         for chunk in text_event_chunks(text) {
             let down = CGEvent::new_keyboard_event(self.source.clone(), 0, true)
                 .map_err(|_| native("keyboard down creation failed"))?;

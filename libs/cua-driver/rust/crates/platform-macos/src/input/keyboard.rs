@@ -7,7 +7,7 @@
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags},
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
 };
 use foreign_types::ForeignType;
 
@@ -30,8 +30,38 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
         .is_some_and(is_screen_sharing_bundle_id)
 }
 
+/// Inspect macOS Secure Event Input state before synthesizing keystrokes,
+/// emitting a structured warning log when active.
+pub fn pre_keystroke_secure_input_check(operation: &str) -> super::diagnostics::SecureInputState {
+    let state = super::diagnostics::secure_input_state();
+    if state.enabled {
+        tracing::warn!(
+            code = super::diagnostics::SECURE_EVENT_INPUT_ACTIVE_CODE,
+            operation,
+            secure_event_input_enabled = true,
+            secure_event_input_pid = ?state.owning_pid,
+            "Secure Event Input is active before keyboard synthesis; macOS may drop synthetic keystrokes"
+        );
+    }
+    state
+}
+
+/// Fail closed with [`super::diagnostics::SecureInputActiveError`] when macOS
+/// Secure Event Input is currently active.
+pub fn ensure_secure_input_inactive() -> Result<(), super::diagnostics::SecureInputActiveError> {
+    let state = super::diagnostics::secure_input_state();
+    if state.enabled {
+        Err(super::diagnostics::SecureInputActiveError {
+            owning_pid: state.owning_pid,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 /// Press and release a single key, delivered to `pid` without stealing focus.
 pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    let _ = pre_keystroke_secure_input_check("press_key");
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     if key == "+" || key.to_lowercase() == "plus" {
         let flags = modifier_flags(&["shift"]);
@@ -53,8 +83,9 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
 
 /// Type a string character-by-character to `pid`.
 pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let _ = pre_keystroke_secure_input_check("type_text");
+    let _period_guard = super::period_guard::PeriodSubstitutionGuard::for_text(text);
+    let source = super::source::agent_event_source()?;
 
     for ch in text.chars() {
         let ch_str = ch.to_string();
@@ -81,8 +112,9 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
 /// Type a string character-by-character with an extra `inter_char_delay_ms`
 /// pause after each character (on top of the internal 8 ms down/up gap).
 pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let _ = pre_keystroke_secure_input_check("type_text_with_delay");
+    let _period_guard = super::period_guard::PeriodSubstitutionGuard::for_text(text);
+    let source = super::source::agent_event_source()?;
 
     for ch in text.chars() {
         let ch_str = ch.to_string();
@@ -149,9 +181,9 @@ pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Res
 pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
+    let _ = pre_keystroke_secure_input_check("press_key_global");
     let key_code = key_name_to_code(key)?;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
 
@@ -228,8 +260,7 @@ pub(super) fn with_global_modifier_keys<T>(
 ) -> anyhow::Result<T> {
     use core_graphics::event::CGEventTapLocation;
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed = Vec::new();
 
@@ -361,8 +392,9 @@ fn release_pid_modifiers(
 pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let _ = pre_keystroke_secure_input_check("type_text_global");
+    let _period_guard = super::period_guard::PeriodSubstitutionGuard::for_text(text);
+    let source = super::source::agent_event_source()?;
     for ch in text.chars() {
         let value = ch.to_string();
         let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
@@ -391,6 +423,9 @@ pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<
 /// used for them.
 pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
+
+    let _ = pre_keystroke_secure_input_check("type_text_physical_global");
+    let _period_guard = super::period_guard::PeriodSubstitutionGuard::for_text(text);
 
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
@@ -427,6 +462,8 @@ pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow
 /// keycode transitions and ignore the flags, so both consumers are served.
 pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
+
+    let _ = pre_keystroke_secure_input_check("press_key_bare_global");
 
     let key_code = key_name_to_code(key)?;
     let mut modifier_keys = Vec::new();
@@ -482,7 +519,9 @@ fn create_bare_keyboard_event(key_code: u16, key_down: bool) -> anyhow::Result<C
         if event_ref.is_null() {
             anyhow::bail!("CGEventCreateKeyboardEvent with default source failed");
         }
-        Ok(CGEvent::from_ptr(event_ref))
+        let event = CGEvent::from_ptr(event_ref);
+        super::source::stamp_agent_event(&event);
+        Ok(event)
     }
 }
 
@@ -622,8 +661,7 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
 }
 
 fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     // HIDSystemState can inherit physically held modifiers. Always overwrite
@@ -640,8 +678,7 @@ fn post_key_no_auth(
     key_down: bool,
     flags: CGEventFlags,
 ) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     event.set_flags(flags);
@@ -757,7 +794,7 @@ pub(super) fn key_name_to_code(key: &str) -> anyhow::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::event::CGEventType;
+    use core_graphics::{event::CGEventType, event_source::CGEventSourceStateID};
 
     #[test]
     fn physical_text_uses_flags_changed_for_balanced_shift_transitions() {
@@ -854,6 +891,14 @@ mod tests {
             z_down
                 .get_integer_value_field(core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE),
             6
+        );
+        assert!(
+            crate::input::source::is_agent_event(&shift_down),
+            "bare Shift down must carry AGENT_EVENT_SOURCE_USER_DATA"
+        );
+        assert!(
+            crate::input::source::is_agent_event(&z_down),
+            "bare key event must carry AGENT_EVENT_SOURCE_USER_DATA"
         );
     }
 

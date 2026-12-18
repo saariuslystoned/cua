@@ -89,3 +89,64 @@ pub fn request_screen_recording() -> bool {
     }
     unsafe { CGRequestScreenCaptureAccess() }
 }
+
+/// Live Input Monitoring grant state — `CGPreflightListenEventAccess()`.
+///
+/// Optional for standard AX / `CGEvent` delivery; required for the
+/// `IOHIDPostEvent` fallback backend and passive `CGEventTap` monitoring.
+pub fn input_monitoring_granted() -> bool {
+    crate::input::diagnostics::input_monitoring_granted()
+}
+
+/// Raise the Input Monitoring TCC prompt if not yet granted —
+/// `CGRequestListenEventAccess()`.
+pub fn request_input_monitoring() -> bool {
+    crate::input::diagnostics::request_input_monitoring()
+}
+
+/// Extended permissions and input-pipeline diagnostic snapshot combining
+/// required TCC grants with Input Monitoring and Secure Event Input state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PermissionsDiagnostics {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+    pub input_monitoring: bool,
+    pub secure_event_input_enabled: bool,
+    pub secure_event_input_pid: Option<u32>,
+}
+
+/// Read live TCC grants together with Input Monitoring and Secure Event Input
+/// diagnostics.
+pub fn current_diagnostics() -> PermissionsDiagnostics {
+    let status = current_status();
+    let input = crate::input::diagnostics::current_input_diagnostics();
+    PermissionsDiagnostics {
+        accessibility: status.accessibility,
+        screen_recording: status.screen_recording,
+        input_monitoring: input.input_monitoring,
+        secure_event_input_enabled: input.secure_event_input_enabled,
+        secure_event_input_pid: input.secure_event_input_pid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions_diagnostics_serializes_expected_json_keys() {
+        let diag = PermissionsDiagnostics {
+            accessibility: true,
+            screen_recording: true,
+            input_monitoring: false,
+            secure_event_input_enabled: true,
+            secure_event_input_pid: Some(9001),
+        };
+        let value = serde_json::to_value(diag).expect("serialize permissions diagnostics");
+        assert_eq!(value["accessibility"], true);
+        assert_eq!(value["screen_recording"], true);
+        assert_eq!(value["input_monitoring"], false);
+        assert_eq!(value["secure_event_input_enabled"], true);
+        assert_eq!(value["secure_event_input_pid"], 9001);
+    }
+}

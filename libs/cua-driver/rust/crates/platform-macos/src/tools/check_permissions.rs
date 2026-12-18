@@ -309,8 +309,10 @@ fn def() -> &'static ToolDef {
             Apple's request APIs are no-ops when the grant is already active, so this is \
             safe to call repeatedly. Pass {\"prompt\": false} for a purely read-only \
             status check.\n\n\
-            Returns: `accessibility` + `screen_recording` (booleans from the TCC \
-            preflight APIs), `screen_recording_capturable` (a live ScreenCaptureKit \
+            Returns: `accessibility` + `screen_recording` + `input_monitoring` (booleans from the TCC \
+            preflight APIs), `secure_event_input_enabled` + `secure_event_input_pid` (live Carbon \
+            `IsSecureEventInputEnabled()` and owning IOKit console PID when active), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
             `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
@@ -385,9 +387,11 @@ impl Tool for CheckPermissionsTool {
         if should_prompt {
             let _ = request_accessibility();
             let _ = request_screen_recording();
+            crate::input::diagnostics::invalidate_diagnostics_cache();
         }
         let accessibility = accessibility_granted();
         let screen_recording = screen_recording_granted();
+        let input_diagnostics = crate::input::diagnostics::current_input_diagnostics();
         // (A) Authoritative live probe — see `screen_recording_capturable`.
         // SCShareableContent::get() can itself raise Tahoe's separate
         // private-window-picker bypass consent. A status/read-only call must
@@ -437,9 +441,27 @@ impl Tool for CheckPermissionsTool {
         } else {
             "NOT granted"
         };
+        let im_prefix = if input_diagnostics.input_monitoring {
+            "✅"
+        } else {
+            "ℹ️"
+        };
+        let im_state = if input_diagnostics.input_monitoring {
+            "granted"
+        } else {
+            "not granted (optional; needed for IOHIDPostEvent fallback and EventTap monitoring)"
+        };
         let mut summary = format!(
-            "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
+            "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}.\n{im_prefix} Input Monitoring: {im_state}."
         );
+        if input_diagnostics.secure_event_input_enabled {
+            summary.push_str(&format!(
+                "\n⚠️  {}",
+                crate::input::diagnostics::format_secure_input_message(
+                    input_diagnostics.secure_event_input_pid
+                )
+            ));
+        }
         // Flag a preflight/probe disagreement (the false-positive tell).
         if direct_capture_verification_error.is_some() {
             summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
@@ -485,6 +507,9 @@ impl Tool for CheckPermissionsTool {
         let mut structured = serde_json::json!({
             "accessibility":               accessibility,
             "screen_recording":            screen_recording,
+            "input_monitoring":            input_diagnostics.input_monitoring,
+            "secure_event_input_enabled":  input_diagnostics.secure_event_input_enabled,
+            "secure_event_input_pid":      input_diagnostics.secure_event_input_pid,
             "screen_recording_capturable": screen_recording_capturable,
             "direct_capture_status":        direct_capture_status,
             "direct_capture_error":         direct_capture_error,
@@ -813,5 +838,37 @@ mod tests {
             "only CUA_DRIVER_EMBEDDED=1 may enable embedded mode"
         );
         restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
+    }
+
+    #[tokio::test]
+    async fn read_only_invoke_surfaces_input_monitoring_and_secure_event_input_fields() {
+        let tool = CheckPermissionsTool::new(Arc::new(ToolState::new(false, false, None)));
+        let result = tool.invoke(serde_json::json!({ "prompt": false })).await;
+        assert!(result.is_error.is_none());
+        let structured = result
+            .structured_content
+            .expect("check_permissions must return structured content");
+        assert!(structured["accessibility"].is_boolean());
+        assert!(structured["screen_recording"].is_boolean());
+        assert!(
+            structured["input_monitoring"].is_boolean(),
+            "input_monitoring must be surfaced as a boolean"
+        );
+        assert!(
+            structured["secure_event_input_enabled"].is_boolean(),
+            "secure_event_input_enabled must be surfaced as a boolean"
+        );
+        assert!(
+            structured.get("secure_event_input_pid").is_some(),
+            "secure_event_input_pid key must be present"
+        );
+        if structured["secure_event_input_enabled"] == serde_json::Value::Bool(false) {
+            assert!(structured["secure_event_input_pid"].is_null());
+        } else {
+            assert!(
+                structured["secure_event_input_pid"].is_null()
+                    || structured["secure_event_input_pid"].is_u64()
+            );
+        }
     }
 }

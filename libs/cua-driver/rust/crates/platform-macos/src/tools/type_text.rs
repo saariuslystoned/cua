@@ -36,6 +36,10 @@ use crate::ax::bindings::{
     copy_string_attr, focused_element_of_pid, kAXErrorSuccess, set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
+use crate::input::diagnostics::{
+    format_secure_input_message, secure_input_state, SecureInputState,
+    SECURE_EVENT_INPUT_ACTIVE_CODE,
+};
 use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::CFRelease;
 use cua_driver_core::background_input::BackgroundRefusal;
@@ -182,19 +186,26 @@ impl Tool for TypeTextTool {
                 return synthesis_refusal_result("hid", &refusal, AxAttempt::NotAttempted);
             }
             let result = tokio::task::spawn_blocking(move || {
-                crate::input::keyboard::type_text_global(&text, delay_ms)
+                let secure_input = secure_input_state();
+                let res = crate::input::keyboard::type_text_global(&text, delay_ms);
+                (res, secure_input)
             })
             .await;
             return match result {
-                Ok(Ok(())) => {
-                    ToolResult::text("Typed text into the frontmost desktop application.")
-                        .with_structured(serde_json::json!({
-                            "scope": "desktop",
-                            "path": "hid",
-                            "effect": "unverifiable"
-                        }))
+                Ok((Ok(()), secure_input)) => {
+                    let mut text_msg =
+                        "Typed text into the frontmost desktop application.".to_owned();
+                    let mut structured = serde_json::json!({
+                        "scope": "desktop",
+                        "path": "hid",
+                        "effect": "unverifiable"
+                    });
+                    attach_secure_input_diagnostic(&mut structured, &mut text_msg, secure_input);
+                    ToolResult::text(text_msg).with_structured(structured)
                 }
-                Ok(Err(error)) => ToolResult::error(format!("desktop type_text failed: {error}")),
+                Ok((Err(error), _)) => {
+                    ToolResult::error(format!("desktop type_text failed: {error}"))
+                }
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),
             };
         }
@@ -413,6 +424,9 @@ impl Tool for TypeTextTool {
                 refusal,
                 ax_attempt,
             })) => return synthesis_refusal_result(path, &refusal, ax_attempt),
+            Ok(Ok(TypeTextDelivery::SecureInputRefused { path, secure_input })) => {
+                return secure_input_refusal_result(path, secure_input);
+            }
             Ok(Ok(TypeTextDelivery::Typed(outcome))) => Ok(Ok(outcome)),
             Ok(Err(error)) => Ok(Err(error)),
             Err(error) => Err(error),
@@ -421,11 +435,27 @@ impl Tool for TypeTextTool {
         match result {
             Ok(Ok(outcome)) if outcome.delivered_chars.is_some_and(|n| n < char_count) => {
                 let delivered_chars = outcome.delivered_chars.unwrap_or_default();
-                ToolResult::error(format!(
+                if delivered_chars == 0 && outcome.secure_input.enabled {
+                    let msg = format_secure_input_message(outcome.secure_input.owning_pid);
+                    return ToolResult::error(format!(
+                        "type_text blocked by Secure Event Input: delivered 0 of {char_count} character(s) — {msg}"
+                    ))
+                    .with_structured(serde_json::json!({
+                        "code": SECURE_EVENT_INPUT_ACTIVE_CODE,
+                        "path": outcome.path,
+                        "effect": "blocked",
+                        "requested_chars": char_count,
+                        "delivered_chars": 0,
+                        "secure_event_input_enabled": true,
+                        "secure_event_input_pid": outcome.secure_input.owning_pid,
+                        "retryable": true,
+                    }));
+                }
+                let mut msg = format!(
                     "type_text incomplete: delivered {delivered_chars} of {char_count} character(s){}; retry only the remaining suffix",
                     outcome.detail
-                ))
-                .with_structured(serde_json::json!({
+                );
+                let mut structured = serde_json::json!({
                     "code": "type_text_incomplete",
                     "path": outcome.path,
                     "effect": "partial",
@@ -433,7 +463,9 @@ impl Tool for TypeTextTool {
                     "delivered_chars": delivered_chars,
                     "retryable": true,
                     "retry_from_character": delivered_chars,
-                }))
+                });
+                attach_secure_input_diagnostic(&mut structured, &mut msg, outcome.secure_input);
+                ToolResult::error(msg).with_structured(structured)
             }
             Ok(Ok(outcome)) => {
                 let TypeTextOutcome {
@@ -441,6 +473,7 @@ impl Tool for TypeTextTool {
                     path,
                     verified,
                     delivered_chars,
+                    secure_input,
                 } = outcome;
                 // SURFACE-AWARE VERIFICATION. On any web-content surface —
                 // Chromium/WebKit/Electron — AXValue is not independent renderer
@@ -497,11 +530,11 @@ impl Tool for TypeTextTool {
                             .to_string(),
                     )
                 };
-                ToolResult::text(format!(
+                let mut text_output = format!(
                     "{mark} {char_count} char(s){detail}.{note}{}",
                     changes.result_suffix()
-                ))
-                .with_structured({
+                );
+                let mut structured = {
                     // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we
@@ -562,7 +595,9 @@ impl Tool for TypeTextTool {
                         });
                     }
                     s
-                })
+                };
+                attach_secure_input_diagnostic(&mut structured, &mut text_output, secure_input);
+                ToolResult::text(text_output).with_structured(structured)
             }
             Ok(Err(e)) => ToolResult::error(format!("type_text failed: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -807,6 +842,59 @@ enum TypeTextDelivery {
         refusal: SynthesisRefusal,
         ax_attempt: AxAttempt,
     },
+    SecureInputRefused {
+        path: &'static str,
+        secure_input: SecureInputState,
+    },
+}
+
+fn should_refuse_target_for_secure_input(target_pid: i32, secure_input: SecureInputState) -> bool {
+    if !secure_input.enabled {
+        return false;
+    }
+    match (
+        u32::try_from(target_pid).ok().filter(|&pid| pid > 0),
+        secure_input.owning_pid,
+    ) {
+        (Some(target), Some(owner)) => target == owner,
+        _ => false,
+    }
+}
+
+fn secure_input_refusal_result(path: &'static str, secure_input: SecureInputState) -> ToolResult {
+    let message = format_secure_input_message(secure_input.owning_pid);
+    ToolResult::error(format!(
+        "type_text refused before emitting keystrokes: {message}"
+    ))
+    .with_structured(serde_json::json!({
+        "code": SECURE_EVENT_INPUT_ACTIVE_CODE,
+        "path": path,
+        "effect": "refused",
+        "delivery": "not_sent",
+        "retry": "safe",
+        "secure_event_input_enabled": secure_input.enabled,
+        "secure_event_input_pid": secure_input.owning_pid,
+    }))
+}
+
+fn attach_secure_input_diagnostic(
+    structured: &mut Value,
+    summary: &mut String,
+    secure_input: SecureInputState,
+) {
+    if !secure_input.enabled {
+        return;
+    }
+    let message = format_secure_input_message(secure_input.owning_pid);
+    summary.push_str(&format!("\n⚠️  {message}"));
+    structured["secure_event_input_enabled"] = serde_json::json!(true);
+    structured["secure_event_input_pid"] = serde_json::json!(secure_input.owning_pid);
+    structured["diagnostic"] = serde_json::json!({
+        "code": SECURE_EVENT_INPUT_ACTIVE_CODE,
+        "secure_event_input_enabled": true,
+        "secure_event_input_pid": secure_input.owning_pid,
+        "message": message,
+    });
 }
 
 /// Decide the keyboard policy for a window-addressed background `type_text`.
@@ -864,6 +952,8 @@ struct TypeTextOutcome {
     /// Exact when AX exposed the target value. `None` means delivery could not
     /// be observed, so the existing unverifiable contract remains in force.
     delivered_chars: Option<usize>,
+    /// Pre-keystroke macOS Secure Event Input snapshot (inactive for pure AX writes).
+    secure_input: SecureInputState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1207,6 +1297,18 @@ fn type_text_blocking(
         // the remote host over hundreds of ms, so at 60ms every keystroke was
         // dropped. 200ms covers that re-grab without penalizing an already
         // armed interactive stream on every text chunk.
+        let fg_path = if window_id.is_some() {
+            PATH_KEY_EVENTS_FG
+        } else {
+            PATH_KEY_EVENTS
+        };
+        let secure_input = secure_input_state();
+        if should_refuse_target_for_secure_input(pid, secure_input) {
+            return Ok(TypeTextDelivery::SecureInputRefused {
+                path: fg_path,
+                secure_input,
+            });
+        }
         let foreground_settle_ms = foreground_settle_ms(pid, apps::frontmost_pid());
         let do_type = || {
             cgevent_type_verified(
@@ -1272,6 +1374,7 @@ fn type_text_blocking(
             },
             delivered_chars,
             verified,
+            secure_input,
         }));
     }
 
@@ -1294,6 +1397,13 @@ fn type_text_blocking(
                 ax_attempt: AxAttempt::NotAttempted,
             });
         }
+        let secure_input = secure_input_state();
+        if should_refuse_target_for_secure_input(pid, secure_input) {
+            return Ok(TypeTextDelivery::SecureInputRefused {
+                path: PATH_KEY_EVENTS,
+                secure_input,
+            });
+        }
         tracing::debug!(
             "type_text: pid {pid} is a terminal emulator; skipping AX value-set, \
              using CGEvent key-event synthesis"
@@ -1312,6 +1422,7 @@ fn type_text_blocking(
             path: PATH_KEY_EVENTS,
             verified,
             delivered_chars,
+            secure_input,
         }));
     }
 
@@ -1362,6 +1473,10 @@ fn type_text_blocking(
                 path: PATH_AX,
                 verified: true,
                 delivered_chars: Some(text.chars().count()),
+                secure_input: SecureInputState {
+                    enabled: false,
+                    owning_pid: None,
+                },
             }));
         }
         if let Some(TypedProgress::Partial(delivered_chars)) = ax_progress {
@@ -1371,6 +1486,10 @@ fn type_text_blocking(
                 path: PATH_AX,
                 verified: false,
                 delivered_chars: Some(delivered_chars),
+                secure_input: SecureInputState {
+                    enabled: false,
+                    owning_pid: None,
+                },
             }));
         }
         ax_attempt = match ax_progress {
@@ -1407,6 +1526,14 @@ fn type_text_blocking(
         });
     }
 
+    let secure_input = secure_input_state();
+    if should_refuse_target_for_secure_input(pid, secure_input) {
+        return Ok(TypeTextDelivery::SecureInputRefused {
+            path: PATH_KEY_EVENTS,
+            secure_input,
+        });
+    }
+
     // --- Background rung 2: CGEvent keystrokes with read-back. ---
     // Never clear here: a partial AX write is rare, and clearing would violate
     // insert-at-cursor semantics.
@@ -1424,6 +1551,7 @@ fn type_text_blocking(
         path: PATH_KEY_EVENTS,
         verified,
         delivered_chars,
+        secure_input,
     }))
 }
 
@@ -1722,5 +1850,77 @@ mod tests {
         }
         assert!(screen_sharing_delivery_error(true, true, Some(7)).is_none());
         assert!(screen_sharing_delivery_error(false, false, None).is_none());
+    }
+
+    #[test]
+    fn secure_input_refusal_targets_owning_pid_and_surfaces_structured_code() {
+        let active_target = SecureInputState {
+            enabled: true,
+            owning_pid: Some(4242),
+        };
+        assert!(should_refuse_target_for_secure_input(4242, active_target));
+        assert!(!should_refuse_target_for_secure_input(9999, active_target));
+        assert!(!should_refuse_target_for_secure_input(
+            -1,
+            SecureInputState {
+                enabled: true,
+                owning_pid: None,
+            }
+        ));
+        assert!(!should_refuse_target_for_secure_input(
+            0,
+            SecureInputState {
+                enabled: true,
+                owning_pid: None,
+            }
+        ));
+        assert!(!should_refuse_target_for_secure_input(
+            4242,
+            SecureInputState {
+                enabled: false,
+                owning_pid: None
+            }
+        ));
+
+        let refusal = secure_input_refusal_result(PATH_KEY_EVENTS, active_target);
+        assert_eq!(refusal.is_error, Some(true));
+        let structured = refusal.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "secure_event_input_active");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["delivery"], "not_sent");
+        assert_eq!(structured["retry"], "safe");
+        assert_eq!(structured["secure_event_input_enabled"], true);
+        assert_eq!(structured["secure_event_input_pid"], 4242);
+    }
+
+    #[test]
+    fn secure_input_diagnostic_attaches_only_when_active() {
+        let mut s_inactive = serde_json::json!({ "path": PATH_KEY_EVENTS });
+        let mut summary_inactive = "ok".to_owned();
+        attach_secure_input_diagnostic(
+            &mut s_inactive,
+            &mut summary_inactive,
+            SecureInputState {
+                enabled: false,
+                owning_pid: None,
+            },
+        );
+        assert!(s_inactive.get("diagnostic").is_none());
+        assert_eq!(summary_inactive, "ok");
+
+        let mut s_active = serde_json::json!({ "path": PATH_KEY_EVENTS });
+        let mut summary_active = "ok".to_owned();
+        attach_secure_input_diagnostic(
+            &mut s_active,
+            &mut summary_active,
+            SecureInputState {
+                enabled: true,
+                owning_pid: Some(777),
+            },
+        );
+        assert_eq!(s_active["secure_event_input_enabled"], true);
+        assert_eq!(s_active["secure_event_input_pid"], 777);
+        assert_eq!(s_active["diagnostic"]["code"], "secure_event_input_active");
+        assert!(summary_active.contains("777"));
     }
 }

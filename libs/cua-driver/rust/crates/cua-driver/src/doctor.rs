@@ -54,6 +54,8 @@ pub struct Probe {
     /// Optional multi-line detail (continuation lines indented under the
     /// summary in text mode, separate JSON field in `--json` mode).
     pub detail: Option<String>,
+    /// Optional structured JSON payload for machine-readable probe fields.
+    pub data: Option<serde_json::Value>,
 }
 
 impl Probe {
@@ -63,6 +65,7 @@ impl Probe {
             status: Status::Ok,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn warn(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -71,6 +74,7 @@ impl Probe {
             status: Status::Warn,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn err(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -79,10 +83,15 @@ impl Probe {
             status: Status::Err,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = Some(data);
         self
     }
 }
@@ -145,6 +154,9 @@ impl Report {
                 );
                 if let Some(d) = &p.detail {
                     obj.insert("detail".into(), serde_json::Value::String(d.clone()));
+                }
+                if let Some(data) = &p.data {
+                    obj.insert("data".into(), data.clone());
                 }
                 serde_json::Value::Object(obj)
             })
@@ -564,10 +576,61 @@ fn append_platform_probes(report: &mut Report) {
         report.push(Probe::ok("legacy update script", "not present"));
     }
 
+    let input_diag = platform_macos::input::diagnostics::current_input_diagnostics();
+    append_macos_input_probes(report, input_diag);
+
     report.push(Probe::ok(
         "TCC + cdhash report",
         "for a full bundle / signature / TCC dump, run `cua-driver diagnose`",
     ));
+}
+
+#[cfg(target_os = "macos")]
+fn append_macos_input_probes(
+    report: &mut Report,
+    diag: platform_macos::input::diagnostics::InputDiagnostics,
+) {
+    if diag.input_monitoring {
+        report.push(
+            Probe::ok("input monitoring", "granted (CGPreflightListenEventAccess)")
+                .with_data(serde_json::json!({ "input_monitoring": true })),
+        );
+    } else {
+        report.push(
+            Probe::warn(
+                "input monitoring",
+                "not granted (optional for AX/CGEvent; required for IOHIDPostEvent fallback and EventTap monitoring)",
+            )
+            .with_detail(
+                "grant Input Monitoring in System Settings → Privacy & Security → Input Monitoring when using IOHIDPostEvent or EventTap monitoring.",
+            )
+            .with_data(serde_json::json!({ "input_monitoring": false })),
+        );
+    }
+
+    if diag.secure_event_input_enabled {
+        let msg = platform_macos::input::diagnostics::format_secure_input_message(
+            diag.secure_event_input_pid,
+        );
+        report.push(
+            Probe::warn("secure event input", msg)
+                .with_detail(
+                    "code=secure_event_input_active — exit password fields or disable Secure Keyboard Entry in the owning app before sending synthetic keyboard input.",
+                )
+                .with_data(serde_json::json!({
+                    "secure_event_input_enabled": true,
+                    "secure_event_input_pid": diag.secure_event_input_pid,
+                })),
+        );
+    } else {
+        report.push(
+            Probe::ok("secure event input", "inactive")
+                .with_data(serde_json::json!({
+                    "secure_event_input_enabled": false,
+                    "secure_event_input_pid": serde_json::Value::Null,
+                })),
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -675,5 +738,30 @@ mod tests {
         let report = run();
         // 4 cross-platform + at least 1 platform-specific.
         assert!(report.probes.len() >= 5, "got {}", report.probes.len());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_input_probes_surface_input_monitoring_and_secure_event_input_json() {
+        let mut r = Report::default();
+        append_macos_input_probes(
+            &mut r,
+            platform_macos::input::diagnostics::InputDiagnostics {
+                input_monitoring: false,
+                secure_event_input_enabled: true,
+                secure_event_input_pid: Some(5555),
+            },
+        );
+        let json = r.to_json();
+        assert_eq!(json["ok"], serde_json::Value::Bool(true));
+        let probes = json["probes"].as_array().unwrap();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0]["label"], "input monitoring");
+        assert_eq!(probes[0]["status"], "warn");
+        assert_eq!(probes[0]["data"]["input_monitoring"], false);
+        assert_eq!(probes[1]["label"], "secure event input");
+        assert_eq!(probes[1]["status"], "warn");
+        assert_eq!(probes[1]["data"]["secure_event_input_enabled"], true);
+        assert_eq!(probes[1]["data"]["secure_event_input_pid"], 5555);
     }
 }

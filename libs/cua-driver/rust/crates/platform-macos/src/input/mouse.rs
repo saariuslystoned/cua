@@ -12,7 +12,7 @@
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton},
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
     geometry::CGPoint,
 };
 use foreign_types::ForeignType;
@@ -103,8 +103,7 @@ fn click_at_xy_desktop_inner(
 ) -> anyhow::Result<()> {
     use core_graphics::display::CGDisplay;
     use core_graphics::event::CGEventTapLocation;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let prior = if preserve_cursor {
         Some(
             CGEvent::new(source.clone())
@@ -240,10 +239,53 @@ pub fn scroll_wheel_desktop(
             return Err(anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"));
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
+        super::source::stamp_agent_event(&event);
         event.post(CGEventTapLocation::HID);
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
+}
+
+/// Move the hardware cursor via the optional `IOHIDPostEvent` relative-delta
+/// backend, calibrated against macOS's pointer acceleration curve.
+///
+/// Requires Input Monitoring TCC permission; returns
+/// [`super::hid_delta::HidDeltaError::InputMonitoringMissing`] (`"input_monitoring_missing"`)
+/// when requested without that grant.
+pub fn move_cursor_hid_delta(x: f64, y: f64) -> Result<usize, super::hid_delta::HidDeltaError> {
+    let backend = super::hid_delta::HidDeltaBackend::open()?;
+    let (cur_x, cur_y) = current_cursor_location_or_origin();
+    backend.move_to(cur_x, cur_y, x, y)
+}
+
+/// Click at `(x, y)` via the optional `IOHIDPostEvent` relative-delta backend.
+///
+/// Guarded by Input Monitoring TCC permission (`"input_monitoring_missing"`).
+pub fn click_at_xy_hid_delta(
+    x: f64,
+    y: f64,
+    count: usize,
+    button: &str,
+) -> Result<(), super::hid_delta::HidDeltaError> {
+    let backend = super::hid_delta::HidDeltaBackend::open()?;
+    let (cur_x, cur_y) = current_cursor_location_or_origin();
+    let hid_button = match button {
+        "right" => super::hid_delta::HidMouseButton::Right,
+        "middle" => super::hid_delta::HidMouseButton::Middle,
+        _ => super::hid_delta::HidMouseButton::Left,
+    };
+    backend.click_at(cur_x, cur_y, x, y, hid_button, count)
+}
+
+fn current_cursor_location_or_origin() -> (f64, f64) {
+    super::source::agent_event_source()
+        .ok()
+        .and_then(|src| CGEvent::new(src).ok())
+        .map(|ev| {
+            let pt = ev.location();
+            (pt.x, pt.y)
+        })
+        .unwrap_or((0.0, 0.0))
 }
 
 /// Click one exact desktop point, then restore the user's cursor position.
@@ -319,8 +361,7 @@ fn click_at_xy_inner(
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
@@ -564,8 +605,7 @@ pub fn click_at_xy_chromium(
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
@@ -734,8 +774,7 @@ where
         );
     }
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let flags = parse_modifier_flags(modifiers);
 
     let (cg_button, down_type, dragged_type, up_type) = match button {
@@ -1217,7 +1256,9 @@ fn new_global_mouse_event(
     if event_ref.is_null() {
         Err(())
     } else {
-        Ok(unsafe { CGEvent::from_ptr(event_ref) })
+        let event = unsafe { CGEvent::from_ptr(event_ref) };
+        super::source::stamp_agent_event(&event);
+        Ok(event)
     }
 }
 
@@ -1258,8 +1299,7 @@ fn middle_click_at_xy_inner(
     window_local: Option<(f64, f64)>,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
@@ -1327,8 +1367,7 @@ fn right_click_at_xy_inner(
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
@@ -1558,8 +1597,7 @@ pub fn scroll_wheel_at_xy(
     // gesture. Background windows can retain a stale hit-test location; a
     // nested overflow scroller then receives the wheel nowhere even though
     // the event is successfully posted to the target pid.
-    let primer_source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let primer_source = super::source::agent_event_source()?;
     post_mouse_moved_primer(
         pid,
         &primer_source,
@@ -1577,9 +1615,8 @@ pub fn scroll_wheel_at_xy(
     std::thread::sleep(std::time::Duration::from_millis(12));
 
     for _ in 0..ticks.max(1) {
-        // Fresh source per event, matching the click primitives.
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+        // Configured agent source with 0.0 suppression interval and magic tag.
+        let source = super::source::agent_event_source()?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
         // horizontal = wheel2/axis-2). Convert the driver's pixel-tuned step
         // into a bounded line delta for the event API.
@@ -1827,6 +1864,7 @@ mod tests {
     #[test]
     fn global_drag_events_use_hardware_like_source_and_button_fields() {
         use core_graphics::event::EventField;
+        use core_graphics::event_source::CGEventSourceStateID;
 
         let point = CGPoint::new(10.0, 20.0);
         let cases = [
@@ -1847,6 +1885,10 @@ mod tests {
             assert_eq!(
                 event.get_double_value_field(EventField::MOUSE_EVENT_PRESSURE),
                 pressure
+            );
+            assert!(
+                crate::input::source::is_agent_event(&event),
+                "global mouse event must carry AGENT_EVENT_SOURCE_USER_DATA"
             );
         }
     }

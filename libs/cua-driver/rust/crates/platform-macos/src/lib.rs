@@ -17,7 +17,11 @@ pub mod browser;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
+pub mod capture_stream;
+#[cfg(target_os = "macos")]
 pub mod cursor;
+#[cfg(target_os = "macos")]
+pub mod display_fence;
 #[cfg(target_os = "macos")]
 pub mod focus_guard;
 #[cfg(target_os = "macos")]

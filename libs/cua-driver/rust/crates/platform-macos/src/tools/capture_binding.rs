@@ -22,6 +22,7 @@ impl MacCaptureBindings {
         Self { service }
     }
 
+    #[cfg(test)]
     pub(super) fn publish_window(
         &self,
         args: &serde_json::Value,
@@ -30,6 +31,30 @@ impl MacCaptureBindings {
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
+    ) -> Result<String, ToolResult> {
+        self.publish_window_with_fence(
+            args,
+            pid,
+            window_id,
+            png_bytes,
+            encoded_dimensions,
+            native_dimensions,
+            1,
+            crate::display_fence::monotonic_now_ns(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_window_with_fence(
+        &self,
+        args: &serde_json::Value,
+        pid: i32,
+        window_id: u32,
+        png_bytes: Vec<u8>,
+        encoded_dimensions: (u32, u32),
+        native_dimensions: (u32, u32),
+        display_generation: u64,
+        captured_monotonic_ns: u64,
     ) -> Result<String, ToolResult> {
         let target = CaptureTarget::Window {
             pid: u32::try_from(pid)
@@ -42,9 +67,12 @@ impl MacCaptureBindings {
             png_bytes,
             encoded_dimensions,
             native_dimensions,
+            display_generation,
+            captured_monotonic_ns,
         )
     }
 
+    #[cfg(test)]
     pub(super) fn publish_desktop(
         &self,
         args: &serde_json::Value,
@@ -52,15 +80,37 @@ impl MacCaptureBindings {
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
     ) -> Result<String, ToolResult> {
+        self.publish_desktop_with_fence(
+            args,
+            png_bytes,
+            encoded_dimensions,
+            native_dimensions,
+            1,
+            crate::display_fence::monotonic_now_ns(),
+        )
+    }
+
+    pub(super) fn publish_desktop_with_fence(
+        &self,
+        args: &serde_json::Value,
+        png_bytes: Vec<u8>,
+        encoded_dimensions: (u32, u32),
+        native_dimensions: (u32, u32),
+        display_generation: u64,
+        captured_monotonic_ns: u64,
+    ) -> Result<String, ToolResult> {
         self.publish(
             args,
             CaptureTarget::PrimaryDesktop,
             png_bytes,
             encoded_dimensions,
             native_dimensions,
+            display_generation,
+            captured_monotonic_ns,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         args: &serde_json::Value,
@@ -68,6 +118,8 @@ impl MacCaptureBindings {
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
+        display_generation: u64,
+        captured_monotonic_ns: u64,
     ) -> Result<String, ToolResult> {
         let binding = self
             .service
@@ -79,15 +131,19 @@ impl MacCaptureBindings {
             .map_err(|error| capture_error("capture_publication_failed", error))?;
         let transform = scale_transform(encoded_dimensions, native_dimensions)?;
         self.service
-            .publish(CapturePublication {
-                png_bytes,
-                target,
-                encoded_dimensions: encoded,
-                native_action_dimensions: native,
-                screenshot_to_action: transform,
-                session_id: Arc::<str>::from(binding.session_id()),
-                session_generation: binding.session_generation(),
-            })
+            .publish_with_display_fence(
+                CapturePublication {
+                    png_bytes,
+                    target,
+                    encoded_dimensions: encoded,
+                    native_action_dimensions: native,
+                    screenshot_to_action: transform,
+                    session_id: Arc::<str>::from(binding.session_id()),
+                    session_generation: binding.session_generation(),
+                },
+                Some(display_generation),
+                Some(captured_monotonic_ns),
+            )
             .map(|capture_id| capture_id.to_string())
             .map_err(|error| capture_error("capture_publication_failed", error))
     }
@@ -147,6 +203,31 @@ impl MacCaptureBindings {
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), ToolResult> {
+        let current_display_generation = crate::display_fence::current_display_generation();
+        self.admit_with_live_dimensions_and_display_generation(
+            capture_id,
+            args,
+            target,
+            current_native_action_dimensions,
+            x,
+            y,
+            current_display_generation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_with_live_dimensions_and_display_generation(
+        &self,
+        capture_id: &str,
+        args: &serde_json::Value,
+        target: CaptureTarget,
+        current_native_action_dimensions: NativeActionDimensions,
+        x: f64,
+        y: f64,
+        current_display_generation: u64,
+    ) -> Result<(f64, f64), ToolResult> {
+        let expected_display_generation =
+            crate::display_fence::parse_optional_display_generation(args)?;
         let binding = self
             .service
             .binding_from_args(args)
@@ -155,16 +236,31 @@ impl MacCaptureBindings {
             .parse()
             .map_err(|error: CaptureIdParseError| capture_error(error.wire_code(), error))?;
         self.service
-            .admit_action(CaptureActionRequest {
-                capture_id: parsed,
-                binding,
-                target,
-                current_native_action_dimensions,
-                screenshot_x: x,
-                screenshot_y: y,
-            })
+            .admit_action_with_display_fence(
+                CaptureActionRequest {
+                    capture_id: parsed,
+                    binding,
+                    target,
+                    current_native_action_dimensions,
+                    screenshot_x: x,
+                    screenshot_y: y,
+                },
+                Some(current_display_generation),
+                expected_display_generation,
+            )
             .map(|admission| (admission.action_x, admission.action_y))
-            .map_err(|error| capture_error(error.wire_code(), error))
+            .map_err(|error| {
+                if error == cua_driver_core::capture_runtime::CaptureActionError::StaleDisplayFrame
+                {
+                    crate::display_fence::stale_display_frame_tool_result(
+                        expected_display_generation,
+                        current_display_generation,
+                        error,
+                    )
+                } else {
+                    capture_error(error.wire_code(), error)
+                }
+            })
     }
 
     pub(super) fn retire_session(&self, session_id: &str) {
@@ -280,13 +376,14 @@ mod tests {
         y: f64,
         native: (u32, u32),
     ) -> Result<(f64, f64), ToolResult> {
-        bindings.admit_with_live_dimensions(
+        bindings.admit_with_live_dimensions_and_display_generation(
             capture_id,
             args,
             CaptureTarget::PrimaryDesktop,
             NativeActionDimensions::new(native.0, native.1).unwrap(),
             x,
             y,
+            1,
         )
     }
 
@@ -300,13 +397,14 @@ mod tests {
         y: f64,
         native: (u32, u32),
     ) -> Result<(f64, f64), ToolResult> {
-        bindings.admit_with_live_dimensions(
+        bindings.admit_with_live_dimensions_and_display_generation(
             capture_id,
             args,
             CaptureTarget::Window { pid, window_id },
             NativeActionDimensions::new(native.0, native.1).unwrap(),
             x,
             y,
+            1,
         )
     }
 
@@ -455,5 +553,70 @@ mod tests {
                 &service.binding_from_args(&args).unwrap()
             )
             .is_err());
+    }
+
+    #[test]
+    fn display_generation_bump_refuses_prior_capture_with_stale_display_frame() {
+        let _guard = crate::display_fence::display_generation_test_lock();
+        let service = Arc::new(CaptureService::default());
+        let bindings = MacCaptureBindings::new(service);
+        let session_args = args("display-fence-session");
+        let gen_at_capture = crate::display_fence::bump_display_generation_for_test();
+        let capture_id = bindings
+            .publish_desktop_with_fence(
+                &session_args,
+                png(4, 4),
+                (4, 4),
+                (2, 2),
+                gen_at_capture,
+                crate::display_fence::monotonic_now_ns(),
+            )
+            .unwrap();
+
+        // Simulate display switch / reconfiguration bumping display_generation.
+        let bumped_gen = crate::display_fence::bump_display_generation_for_test();
+        assert!(bumped_gen > gen_at_capture);
+
+        // Even without an explicit display_generation arg, the stored capture's
+        // generation predates the bump and fails closed with "stale_display_frame".
+        let refusal = bindings
+            .admit_with_live_dimensions_and_display_generation(
+                &capture_id,
+                &session_args,
+                CaptureTarget::PrimaryDesktop,
+                NativeActionDimensions::new(2, 2).unwrap(),
+                2.0,
+                2.0,
+                bumped_gen,
+            )
+            .unwrap_err();
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["code"], "stale_display_frame");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["current_display_generation"], bumped_gen);
+
+        // Explicitly passing a stale display_generation also fails closed.
+        let stale_arg = serde_json::json!({
+            "_session_id": "display-fence-session",
+            "display_generation": gen_at_capture,
+        });
+        let stale_refusal = bindings
+            .admit_with_live_dimensions_and_display_generation(
+                &capture_id,
+                &stale_arg,
+                CaptureTarget::PrimaryDesktop,
+                NativeActionDimensions::new(2, 2).unwrap(),
+                2.0,
+                2.0,
+                bumped_gen,
+            )
+            .unwrap_err();
+        let stale_structured = stale_refusal.structured_content.unwrap();
+        assert_eq!(stale_structured["code"], "stale_display_frame");
+        assert_eq!(
+            stale_structured["expected_display_generation"],
+            gen_at_capture
+        );
+        assert_eq!(stale_structured["current_display_generation"], bumped_gen);
     }
 }

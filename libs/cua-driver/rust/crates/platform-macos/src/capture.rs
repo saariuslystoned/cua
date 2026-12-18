@@ -233,6 +233,11 @@ where
 
 /// Shell compatibility path: `screencapture -l <id> -x -o <tmp.png>`.
 fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
+    if !crate::permissions::status::screen_recording_granted() {
+        anyhow::bail!(
+            "Screen Recording permission not granted (CGPreflightScreenCaptureAccess returned false)"
+        );
+    }
     let capture = SecureCapturePath::new("window.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
 
@@ -455,6 +460,12 @@ fn build_window_capture_plan(
 ) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
 
+    if !crate::permissions::status::screen_recording_granted() {
+        anyhow::bail!(
+            "Screen Recording permission not granted (CGPreflightScreenCaptureAccess returned false)"
+        );
+    }
+
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
 
@@ -639,6 +650,11 @@ fn retry_after_identity_change(
 /// see module docs for Apple + crate source URLs. No subprocess/temp/base64.
 /// Warm hits reuse a bounded two-second filter/config plan cache.
 fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<Vec<u8>> {
+    if !crate::permissions::status::screen_recording_granted() {
+        anyhow::bail!(
+            "Screen Recording permission not granted (CGPreflightScreenCaptureAccess returned false)"
+        );
+    }
     let identity = current_window_capture_identity(window_id)?;
     let cached = {
         let mut cache = lock_window_plan_cache();
@@ -755,9 +771,14 @@ pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
     Ok((b64, w, h))
 }
 
-/// Capture the full main display.
-/// Returns raw PNG bytes or an error.
-pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
+/// Capture the full main display using the legacy `/usr/sbin/screencapture -x`
+/// subprocess fallback (cannot exclude agent overlay windows).
+pub fn screenshot_display_bytes_shell() -> anyhow::Result<Vec<u8>> {
+    if !crate::permissions::status::screen_recording_granted() {
+        anyhow::bail!(
+            "Screen Recording permission not granted (CGPreflightScreenCaptureAccess returned false)"
+        );
+    }
     let capture = SecureCapturePath::new("display.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
 
@@ -787,6 +808,97 @@ pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Cold one-shot ScreenCaptureKit display capture (no persistent `SCStream`),
+/// exposed for fallback and baseline benchmarking.
+pub fn screenshot_display_bytes_oneshot_sck(
+    excluded_window_ids: &[u32],
+    required_excluded_id: Option<u32>,
+) -> anyhow::Result<Vec<u8>> {
+    use core_graphics::display::CGMainDisplayID;
+    use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
+    use screencapturekit::screenshot_manager::SCScreenshotManager;
+
+    if !crate::permissions::status::screen_recording_granted() {
+        anyhow::bail!(
+            "Screen Recording permission not granted (CGPreflightScreenCaptureAccess returned false)"
+        );
+    }
+
+    let content = SCShareableContent::get()
+        .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
+    // SAFETY: CGMainDisplayID takes no arguments and only reads WindowServer state.
+    let main_display_id = unsafe { CGMainDisplayID() };
+    let display = content
+        .displays()
+        .into_iter()
+        .find(|display| display.display_id() == main_display_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
+        })?;
+    let windows = content.windows();
+    let excluded: Vec<_> = windows
+        .iter()
+        .filter(|window| excluded_window_ids.contains(&window.window_id()))
+        .collect();
+    if let Some(required) = required_excluded_id {
+        if !excluded.iter().any(|window| window.window_id() == required) {
+            anyhow::bail!("ScreenCaptureKit does not list the overlay window {required}");
+        }
+    }
+
+    let mut filter = SCContentFilter::create()
+        .with_display(&display)
+        .with_excluding_windows(&excluded)
+        .build();
+    filter.set_include_menu_bar(true);
+
+    let scale = f64::from(filter.point_pixel_scale()).max(1.0);
+    let rect = filter.content_rect();
+    let (width_pts, height_pts) = if content_rect_usable(rect) {
+        (rect.size.width, rect.size.height)
+    } else {
+        let frame = display.frame();
+        (frame.size.width, frame.size.height)
+    };
+    let config = SCStreamConfiguration::new()
+        .with_width(rounded_pixel_dim(width_pts * scale, "width")?)
+        .with_height(rounded_pixel_dim(height_pts * scale, "height")?)
+        .with_shows_cursor(false);
+
+    let image = SCScreenshotManager::capture_image(&filter, &config)
+        .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
+    cgimage_to_png(&image, "main display")
+}
+
+/// Capture the full main display.
+/// Returns raw PNG bytes or an error.
+///
+/// Prefers the persistent warm self-excluding `SCStream` frame cache and falls
+/// back cleanly to `/usr/sbin/screencapture -x` if ScreenCaptureKit permission
+/// or stream startup is unavailable (for example in headless CI).
+pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
+    match crate::capture_stream::capture_main_display_png(None) {
+        Ok(capture) if !capture.bytes.is_empty() => Ok(capture.bytes),
+        Ok(_) => screenshot_display_bytes_shell(),
+        Err(error) => {
+            tracing::debug!(
+                "warm SCStream main-display capture unavailable ({error:#}); using screencapture fallback"
+            );
+            screenshot_display_bytes_shell()
+        }
+    }
+}
+
+/// Result of a main-display capture including exclusion status and frame-fence
+/// metadata (`display_generation` + `captured_monotonic_ns`).
+#[derive(Debug)]
+pub struct DisplayCaptureOutput {
+    pub png_bytes: Vec<u8>,
+    pub overlay_capture: cursor_overlay::capture_exclusion::AgentOverlayCapture,
+    pub display_generation: u64,
+    pub captured_monotonic_ns: u64,
+}
+
 /// Name reported in `agent_overlay_capture.method` for the macOS mechanism.
 pub const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 
@@ -806,25 +918,128 @@ fn display_capture_gate() -> &'static NativeCaptureGate {
 /// and external recorders keep seeing it.
 struct OverlayExcluder;
 
-impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExcluder {
-    type Hidden = u32;
+fn overlay_exclusion_decision(
+    overlay_id: Option<u32>,
+    overlay_may_show_pixels: bool,
+    has_registered_excluded: bool,
+) -> cursor_overlay::capture_exclusion::ExclusionStart<Option<u32>> {
+    use cursor_overlay::capture_exclusion::ExclusionStart;
+    match overlay_id {
+        Some(window_id) if overlay_may_show_pixels => ExclusionStart::Excluded {
+            method: OVERLAY_EXCLUSION_METHOD,
+            hidden: Some(window_id),
+        },
+        _ if has_registered_excluded => ExclusionStart::Excluded {
+            method: OVERLAY_EXCLUSION_METHOD,
+            hidden: None,
+        },
+        _ => ExclusionStart::NotPresent,
+    }
+}
 
-    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<u32> {
-        use cursor_overlay::capture_exclusion::ExclusionStart;
-        match crate::cursor::overlay::overlay_window_id() {
-            Some(window_id) if crate::cursor::overlay::overlay_may_show_pixels() => {
-                ExclusionStart::Excluded {
-                    method: OVERLAY_EXCLUSION_METHOD,
-                    hidden: window_id,
-                }
-            }
-            // No overlay window, or nothing painted in it: the plain display
-            // capture has no overlay pixels to leave out.
-            _ => ExclusionStart::NotPresent,
-        }
+impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExcluder {
+    type Hidden = Option<u32>;
+
+    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<Option<u32>> {
+        overlay_exclusion_decision(
+            crate::cursor::overlay::overlay_window_id(),
+            crate::cursor::overlay::overlay_may_show_pixels(),
+            crate::capture_stream::has_registered_excluded_windows(),
+        )
     }
 
-    fn restore(&self, _window_id: u32) {}
+    fn restore(&self, _window_id: Option<u32>) {}
+}
+
+/// Capture the main display for the agent with the Driver's cursor overlay and
+/// any registered excluded agent windows left out, returning PNG bytes,
+/// exclusion status, and `(display_generation, captured_monotonic_ns)` fence
+/// metadata.
+///
+/// Prefers the persistent warm `SCStream` cache (`capture_stream`), falls back
+/// to one-shot `SCScreenshotManager`, and finally falls back to
+/// `/usr/sbin/screencapture -x` (reporting `not_excluded` when overlays were
+/// present).
+pub fn screenshot_display_excluding_overlay_with_fence() -> anyhow::Result<DisplayCaptureOutput> {
+    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
+
+    let ((png_bytes, display_generation, captured_monotonic_ns), overlay_capture) =
+        capture_excluding_overlays(
+            &OverlayExcluder,
+            |overlay| -> anyhow::Result<((Vec<u8>, u64, u64), ResidualCheck)> {
+            let required_overlay_id = overlay.and_then(|id| *id);
+            let want_exclusion = overlay.is_some();
+
+            // Primary path: persistent warm self-excluding SCStream cache.
+            match crate::capture_stream::capture_main_display_png(required_overlay_id) {
+                Ok(capture) if !capture.bytes.is_empty() => {
+                    return Ok((
+                        (
+                            capture.bytes,
+                            capture.display_generation,
+                            capture.captured_monotonic_ns,
+                        ),
+                        ResidualCheck::Clean,
+                    ));
+                }
+                Ok(_) => {}
+                Err(stream_err) => {
+                    tracing::debug!(
+                        "warm SCStream display capture failed ({stream_err:#}); trying fallback"
+                    );
+                }
+            }
+
+            if !want_exclusion {
+                let stamp = crate::display_fence::capture_fence_stamp();
+                let bytes = screenshot_display_bytes_shell()?;
+                return Ok((
+                    (bytes, stamp.display_generation, stamp.captured_monotonic_ns),
+                    ResidualCheck::Clean,
+                ));
+            }
+
+            // Secondary native fallback: one-shot SCScreenshotManager with the
+            // same excluded window set.
+            let excluded_ids = crate::capture_stream::excluded_window_ids();
+            let oneshot = run_native_capture_worker(
+                display_capture_gate(),
+                DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+                move || {
+                    let stamp = crate::display_fence::capture_fence_stamp();
+                    let bytes =
+                        screenshot_display_bytes_oneshot_sck(&excluded_ids, required_overlay_id)?;
+                    Ok((bytes, stamp.display_generation, stamp.captured_monotonic_ns))
+                },
+            );
+            match oneshot {
+                Ok(result) => Ok((result, ResidualCheck::Clean)),
+                Err(error) => {
+                    tracing::warn!(
+                        "ScreenCaptureKit display capture without the overlay failed: {error:#}"
+                    );
+                    let stamp = crate::display_fence::capture_fence_stamp();
+                    let bytes = screenshot_display_bytes_shell()?;
+                    Ok((
+                        (bytes, stamp.display_generation, stamp.captured_monotonic_ns),
+                        ResidualCheck::Residual {
+                            reason: format!(
+                                "ScreenCaptureKit could not capture the display without the \
+                                 overlay window ({error:#}); the screencapture fallback includes \
+                                 every on-screen window"
+                            ),
+                        },
+                    ))
+                }
+            }
+        })?;
+
+    Ok(DisplayCaptureOutput {
+        png_bytes,
+        overlay_capture,
+        display_generation,
+        captured_monotonic_ns,
+    })
 }
 
 /// Capture the main display for the agent with the Driver's cursor overlay
@@ -836,90 +1051,8 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
-    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-    capture_excluding_overlays(&OverlayExcluder, |overlay| {
-        let Some(&overlay_window_id) = overlay else {
-            return Ok((screenshot_display_bytes()?, ResidualCheck::Clean));
-        };
-        match run_native_capture_worker(
-            display_capture_gate(),
-            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck_excluding(overlay_window_id),
-        ) {
-            Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
-            Err(error) => {
-                tracing::warn!(
-                    "ScreenCaptureKit display capture without the overlay failed: {error:#}"
-                );
-                let bytes = screenshot_display_bytes()?;
-                Ok((
-                    bytes,
-                    ResidualCheck::Residual {
-                        reason: format!(
-                            "ScreenCaptureKit could not capture the display without the \
-                             overlay window ({error:#}); the screencapture fallback includes \
-                             every on-screen window"
-                        ),
-                    },
-                ))
-            }
-        }
-    })
-}
-
-/// Main display at native pixel size through ScreenCaptureKit, with one
-/// window (the overlay) excluded. Requires macOS 14 for
-/// `SCScreenshotManager`.
-fn screenshot_main_display_sck_excluding(excluded_window_id: u32) -> anyhow::Result<Vec<u8>> {
-    use core_graphics::display::CGMainDisplayID;
-    use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
-    use screencapturekit::screenshot_manager::SCScreenshotManager;
-
-    let content = SCShareableContent::get()
-        .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
-    // SAFETY: CGMainDisplayID takes no arguments and only reads WindowServer state.
-    let main_display_id = unsafe { CGMainDisplayID() };
-    let display = content
-        .displays()
-        .into_iter()
-        .find(|display| display.display_id() == main_display_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
-        })?;
-    let windows = content.windows();
-    let excluded = windows
-        .iter()
-        .find(|window| window.window_id() == excluded_window_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "ScreenCaptureKit does not list the overlay window {excluded_window_id}"
-            )
-        })?;
-
-    let mut filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&[excluded])
-        .build();
-    // `screencapture` includes the menu bar; keep the same image.
-    filter.set_include_menu_bar(true);
-
-    let scale = f64::from(filter.point_pixel_scale());
-    let rect = filter.content_rect();
-    let (width_pts, height_pts) = if content_rect_usable(rect) {
-        (rect.size.width, rect.size.height)
-    } else {
-        let frame = display.frame();
-        (frame.size.width, frame.size.height)
-    };
-    let config = SCStreamConfiguration::new()
-        .with_width(rounded_pixel_dim(width_pts * scale, "width")?)
-        .with_height(rounded_pixel_dim(height_pts * scale, "height")?)
-        // `screencapture -x` leaves the hardware pointer out too.
-        .with_shows_cursor(false);
-
-    let image = SCScreenshotManager::capture_image(&filter, &config)
-        .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
-    cgimage_to_png(&image, "main display")
+    let output = screenshot_display_excluding_overlay_with_fence()?;
+    Ok((output.png_bytes, output.overlay_capture))
 }
 
 /// Capture the main display and return (base64-encoded PNG, width, height).
@@ -1251,5 +1384,33 @@ mod tests {
             3
         );
         assert_eq!(SPAWNED_WORK.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn overlay_exclusion_returns_not_present_for_hidden_overlay_without_extra_windows() {
+        use cursor_overlay::capture_exclusion::ExclusionStart;
+
+        assert!(matches!(
+            overlay_exclusion_decision(Some(42), false, false),
+            ExclusionStart::NotPresent
+        ));
+        assert!(matches!(
+            overlay_exclusion_decision(None, false, false),
+            ExclusionStart::NotPresent
+        ));
+        assert!(matches!(
+            overlay_exclusion_decision(Some(42), true, false),
+            ExclusionStart::Excluded {
+                method: OVERLAY_EXCLUSION_METHOD,
+                hidden: Some(42),
+            }
+        ));
+        assert!(matches!(
+            overlay_exclusion_decision(Some(42), false, true),
+            ExclusionStart::Excluded {
+                method: OVERLAY_EXCLUSION_METHOD,
+                hidden: None,
+            }
+        ));
     }
 }

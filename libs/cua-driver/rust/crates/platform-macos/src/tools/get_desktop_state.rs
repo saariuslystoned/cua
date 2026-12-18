@@ -98,11 +98,16 @@ impl Tool for GetDesktopStateTool {
                 u32,
                 (u32, u32),
                 cursor_overlay::capture_exclusion::AgentOverlayCapture,
+                u64,
+                u64,
             )> {
                 // The agent reads this image, so the Driver's own cursor and
                 // session pill must not sit over the controls it is reading.
-                let (png, overlay_capture) =
-                    crate::capture::screenshot_display_bytes_excluding_overlay()?;
+                let captured = crate::capture::screenshot_display_excluding_overlay_with_fence()?;
+                let png = captured.png_bytes;
+                let overlay_capture = captured.overlay_capture;
+                let display_generation = captured.display_generation;
+                let captured_monotonic_ns = captured.captured_monotonic_ns;
                 let full = crate::capture::png_dimensions(&png)?;
                 // Opt-in cap; later desktop-scope pixels from the capped
                 // image are mapped back at dispatch and by its capture_id.
@@ -115,20 +120,46 @@ impl Tool for GetDesktopStateTool {
                 let (w, h) = crate::capture::png_dimensions(&png)?;
                 if let Some(ref path) = out_file {
                     std::fs::write(path, &png)?;
-                    Ok((png, Some(path.clone()), w, h, full, overlay_capture))
+                    Ok((
+                        png,
+                        Some(path.clone()),
+                        w,
+                        h,
+                        full,
+                        overlay_capture,
+                        display_generation,
+                        captured_monotonic_ns,
+                    ))
                 } else {
-                    Ok((png, None, w, h, full, overlay_capture))
+                    Ok((
+                        png,
+                        None,
+                        w,
+                        h,
+                        full,
+                        overlay_capture,
+                        display_generation,
+                        captured_monotonic_ns,
+                    ))
                 }
             },
         )
         .await;
 
-        let (png, file_path, screenshot_width, screenshot_height, full_size, overlay_capture) =
-            match res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => return ToolResult::error(format!("Desktop screenshot failed: {e}")),
-                Err(e) => return ToolResult::error(format!("Desktop screenshot task error: {e}")),
-            };
+        let (
+            png,
+            file_path,
+            screenshot_width,
+            screenshot_height,
+            full_size,
+            overlay_capture,
+            display_generation,
+            captured_monotonic_ns,
+        ) = match res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return ToolResult::error(format!("Desktop screenshot failed: {e}")),
+            Err(e) => return ToolResult::error(format!("Desktop screenshot task error: {e}")),
+        };
 
         let native_width = match u32::try_from(screen_width) {
             Ok(width) => width,
@@ -138,11 +169,13 @@ impl Tool for GetDesktopStateTool {
             Ok(height) => height,
             Err(_) => return ToolResult::error("Desktop screen height is out of range."),
         };
-        let capture_id = match self.state.capture_bindings.publish_desktop(
+        let capture_id = match self.state.capture_bindings.publish_desktop_with_fence(
             &capture_args,
             png.clone(),
             (screenshot_width, screenshot_height),
             (native_width, native_height),
+            display_generation,
+            captured_monotonic_ns,
         ) {
             Ok(capture_id) => capture_id,
             Err(error) => return error,
@@ -170,6 +203,8 @@ impl Tool for GetDesktopStateTool {
             "scale_factor": scale_factor,
             "screenshot_mime_type": "image/png",
             "capture_id": capture_id,
+            "display_generation": display_generation,
+            "captured_monotonic_ns": captured_monotonic_ns,
             "agent_overlay_capture": overlay_capture,
         });
         if full_size != (screenshot_width, screenshot_height) {
